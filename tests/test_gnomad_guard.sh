@@ -243,7 +243,7 @@ check ask "python -c \"ht.write('gs://gnomad/release/4.1/ht/x.ht', overwrite=Tru
 check ask "python -c \"ht.export('gs://gnomad/release/4.1/tsv/x.tsv.bgz')\"" 'writes to a gnomAD release path from Python'
 check ask 'gsutil cp x gs://gnomad/release/4.1/json/ 2>&1' 'writes to a gnomAD release path'
 check ask 'gsutil -m cp -r out/ gs://gnomad/release/4.1/json/ > cp.log' 'writes to a gnomAD release path'
-check ask 'gsutil iam ch allUsers:objectViewer gs://gnomad/release/4.1/' 'writes to a gnomAD release path'
+check block 'gsutil iam ch allUsers:objectViewer gs://gnomad/release/4.1/' 'changes IAM permissions'
 check pass 'gsutil iam get gs://gnomad/release/4.1/'
 check pass "python -c \"import hail as hl; hl.read_table('gs://gnomad/release/4.1/ht/x.ht').write('gs://my-bucket/tmp/x.ht')\""
 check pass "python -c \"open('out.txt', 'w').write(open('gs_paths.txt').read()); print('gs://gnomad/release/4.1/')\""
@@ -346,6 +346,46 @@ check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 150' '150 
 GNOMAD_GUARD_MAX_WORKERS=10
 check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 20' '20 workers'
 unset GNOMAD_GUARD_MAX_WORKERS
+
+echo "== secrets: .env files, credentials and access tokens"
+check_file block Read .env
+check_file block Read config/.env.local
+check_file block Edit build.env
+check_file block Write .env
+check_file pass Read config/settings.json
+check ask 'cat .env' '.env file'
+check ask 'grep API_KEY .env.local'
+check pass 'source .venv/bin/activate'
+check ask 'cat ~/.config/gcloud/application_default_credentials.json' 'credential files'
+check ask 'gcloud auth print-access-token' 'access token'
+
+echo "== permissions: IAM changes block; reading a policy passes"
+check pass 'gsutil iam get gs://my-bucket'
+check pass 'gcloud iam service-accounts list'
+check pass 'gcloud projects get-iam-policy my-project'
+check block 'gsutil -m iam ch allUsers:objectViewer gs://my-bucket'
+check block 'gcloud projects add-iam-policy-binding my-project --member user:someone@example.org --role roles/owner'
+check block 'gcloud storage buckets add-iam-policy-binding gs://my-bucket --member allUsers --role roles/storage.objectViewer'
+check block 'gcloud iam service-accounts keys create key.json --iam-account my-sa@my-project.iam.gserviceaccount.com'
+
+echo "== bucket-owner settings"
+check pass 'gsutil versioning get gs://my-bucket'
+check pass 'gsutil lifecycle get gs://my-bucket'
+check pass 'gsutil retention get gs://my-bucket'
+check block 'gsutil retention lock gs://my-bucket'
+check block 'gcloud storage buckets update gs://my-bucket --lock-retention-period'
+check ask 'gsutil lifecycle set lifecycle.json gs://my-bucket' 'lifecycle rules'
+check ask 'gcloud storage buckets update gs://my-bucket --lifecycle-file=rules.json'
+check ask 'gsutil versioning set off gs://my-bucket'
+check ask 'gcloud storage buckets update gs://my-bucket --clear-soft-delete'
+check ask 'gsutil requesterpays set off gs://gnomad-public-requester-pays'
+check ask 'gsutil -m acl ch -r -u AllUsers:R gs://my-bucket/out/' 'readable by anyone'
+check ask 'gsutil defacl set public-read gs://my-bucket'
+check ask 'gcloud storage buckets update gs://my-bucket --no-public-access-prevention'
+check ask 'gcloud storage buckets update gs://my-bucket --clear-default-encryption-key'
+check ask 'gcloud kms keys versions destroy 1 --key k --keyring r --location us'
+check ask 'gsutil signurl -d 7d key.json gs://my-bucket/x.vcf.gz' 'valid for 7d'
+check ask 'gcloud storage sign-url gs://my-bucket/x.vcf.gz --duration=7d --private-key-file=key.json'
 
 echo "== text that is only data: messages, echo and grep arguments, heredocs written to files"
 check pass 'git commit -m "Block git push --force in the hook"'

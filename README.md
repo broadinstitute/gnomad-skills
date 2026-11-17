@@ -71,6 +71,10 @@ script.
   `--max-idle` or no auto-stop (`--no-max-idle`); and before stopping or
   deleting a cluster or cancelling a job or batch. A plain
   `hailctl dataproc ... --dry-run`, with no pipe, redirect or quoting, passes.
+- **Secrets and permissions:** blocks Read, Edit or Write on `.env` files,
+  IAM changes and bucket retention locks. Asks before printing access tokens
+  or reading credential files, and before bucket-owner settings (lifecycle
+  rules, versioning, ACLs, encryption keys, signed URLs).
 
 It matches the command text, so it also catches spellings that permission
 rules miss, such as `git push origin main --force` or
