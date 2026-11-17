@@ -130,6 +130,22 @@ check_in "$repos/on_main" block "cd $repos/on_feature & git push --force-with-le
 check_in "$repos/on_main" block "cd $repos/on_feature || git push --force-with-lease --force-if-includes" 'could not identify'
 rm -rf "$repos"
 
+echo "== local work that rewind can't bring back"
+check pass 'rm notes.txt'
+check pass 'rm -rf build/ dist/ .pytest_cache'
+check pass 'git restore --staged README.md'
+check pass 'git clean -n'
+check pass 'git checkout -b new-branch'
+check ask 'rm -rf src/old_module' 'deletes local files (src/old_module)'
+check ask 'cd ~/gnomad_qc && rm -f *.ht'
+check ask "find . -name '*.log' -delete"
+check ask 'git reset --hard HEAD~1'
+check ask 'git clean -fdx'
+check ask 'git checkout -- gnomad/utils/constraint.py'
+check ask 'git restore .'
+check ask 'git stash drop'
+check ask 'git branch -D old-branch'
+
 echo "== text that is only data: messages, echo and grep arguments, heredocs written to files"
 check pass 'git commit -m "Block git push --force in the hook"'
 check pass 'git commit -am "never git push -f to main"'
