@@ -21,6 +21,8 @@ description, or by typing their name. User-invoked skills only run when typed.
   with local repros, end-to-end checks of High findings, and a ranked
   `REVIEW.md` of draft PR comments. Read-only: never posts, never submits to
   Dataproc or Batch. `/gnomad-pr-review <PR> [model=...] [second-opinion=...]`.
+  `/gnomad-pr-review cleanup [PR]` removes the venv, worktrees and scratch
+  files a review left behind, after asking.
 
 ### Model-invoked
 
@@ -66,7 +68,7 @@ The symlinks point into the checkout, so that is all. Re-run
   active in every repo on the machine, so the prefix keeps them out of the way
   elsewhere.
 - Say in the description that the skill is for gnomAD repos, and make it work
-  in all four. Check the repo's `CLAUDE.md`, or for the file in question,
+  in all six. Check the repo's `CLAUDE.md`, or for the file in question,
   before relying on a `tests/` directory, a `.github/release.yml` or a public
   API; only gnomad_methods has all three.
 - Reference another skill by telling Claude to call the Skill tool with its

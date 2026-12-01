@@ -1,7 +1,7 @@
 ---
 name: gnomad-pr-review
 description: Thorough multi-agent review of a large gnomAD Hail pipeline PR (gnomad_qc, gnomad_methods, gnomad-constraint, gnomad_mnv, regional_missense_constraint, gnomad_chets) - one reviewer agent per file, local repros, end-to-end checks of High findings, and a ranked REVIEW.md with draft PR comments. Read-only - never posts, never submits to Dataproc or Batch.
-argument-hint: "[PR number, URL, or branch] [model=opus|sonnet|fable, or core:M,pipeline:M,tests:M,docs:M] [second-opinion=no|fable|sonnet] [second-opinion-scope=medium|high] [findings=all|one]"
+argument-hint: "[PR number, URL, or branch] [model=opus|sonnet|fable, or core:M,pipeline:M,tests:M,docs:M] [second-opinion=no|fable|sonnet] [second-opinion-scope=all|medium|high] [findings=all|one], or: cleanup [PR number]"
 disable-model-invocation: true
 ---
 
@@ -14,18 +14,23 @@ The target is the PR the user named in the invocation (number, URL, or branch). 
 The invocation can also carry options as `key=value` words after the PR:
 - `model=...`: which model the reviewer agents use for each part (see "Model choice"). One model (`model=fable`) applies to every part; `part:model` pairs (`model=core:fable,tests:opus`) override those parts and leave the rest at their defaults.
 - `second-opinion=no|fable|sonnet`: off, or the model that checks Opus agents' findings; Sonnet and Fable findings are checked by Opus (Phase 6).
-- `second-opinion-scope=medium|high`: which findings get a second opinion: High and Medium (default), or High only.
+- `second-opinion-scope=all|medium|high`: which findings get a second opinion: every High, Medium and Low finding, High and Medium (default), or High only.
 - `findings=all|one`: how the findings reach the user at the end: the full chat summary at once (default), or one finding per turn, next on request (Phase 7).
 
 Any option given here answers the matching Phase 1 question, so don't ask it again. If a value isn't recognized, ask.
+
+If the first word is `cleanup`, don't review anything: go straight to Phase 8. With a PR number, clean up that review's directory. With none, list every `/tmp/pr*_review` directory and every stale worktree entry and ask which to clean up.
 
 ## How the user wants this done
 
 - **Plan first.** Size up the PR, then tell the user your plan and wait for a go-ahead before starting the review. If the plan changes along the way, tell them.
 - **Read-only.** Never post comments or reviews, never commit or push, never submit to Dataproc or Hail Batch, never run `hailctl`, and never write to GCS. Reading GCS (even small reads) also needs the user's OK first. All of Us or other individual-level data must never be read locally, ever.
+- **Work in the review directory, never in the user's checkout.** The session usually starts in the user's own checkout. The review runs in a separate worktree under `{REVIEW_DIR}`, and every command runs from there (`cd {REPO_PATH} && ...` or `git -C {REPO_PATH} ...`), including one-off checks. A tool run from the user's checkout can write into it without being asked: an `.Rprofile`, a cache, a formatter. The only commands that touch the user's repo are `git fetch` and `git worktree add`, `remove` and `prune`.
 - **One agent per file, and the agents talk.** When one file uses another file's functions, the owning agents check the hand-off with each other.
 - **Ranked output with locations.** Every finding gets a priority, a file:line (at the review commit), the function name, and a draft PR comment.
-- **Write plainly and briefly** in chat, in the file, and in draft comments. Drafts are for the user to edit; write them as a human reviewer would.
+- **Raise what matters.** A finding being real isn't enough to raise it. Before anything is presented, check what the author already says about it, whether anything is wrong on a normal run, and whether a failure would be loud or silent (Phase 5). A short list the user can post beats a long one they have to argue down.
+- **Write plainly and briefly** in chat, in the file, and in draft comments. Drafts are for the user to edit; write them as a human reviewer would. The user hasn't read the code or the reviewers' reports, so say what the code does and what you're asking for, in words.
+- **Use plain language in every draft comment.** Everyday words and full sentences, the way you'd say it to a colleague. No shorthand, no made-up labels, and no unusual word where a common one says the same thing, even if the code or the docs use it. Say what a number is and where it comes from.
 - **Check the High findings end to end** before calling the review done (Phase 6). The user expects this every time.
 - When the user asks to see the review file, **print its contents in your reply.** Tool output isn't shown to them.
 
@@ -56,16 +61,20 @@ The user picks `opus`, `sonnet` or `fable` for each part:
    ```bash
    gh api repos/<owner>/<repo>/pulls/<PR>/comments --paginate -q '.[] | "=== \(.path):\(.line // .original_line) [\(.user.login)]\n\(.body)\n"'
    gh pr view <PR> --json comments -q '.comments[] | "[\(.author.login)] \(.body)"'
+   gh pr view <PR> --json reviews -q '.reviews[] | select(.body != "") | "[\(.author.login) \(.state)] \(.body)"'
    ```
+   The three commands get inline comments, conversation comments, and the summary text of submitted reviews.
    Read the author's own comments closely; they often document known problems.
    Their line numbers can refer to an older commit; re-check against the PR head before treating anything as already raised.
 3. Size it up:
    - `git fetch`, then run `git diff --stat origin/<base>...origin/<head>`.
    - Get the line count of each changed file at the PR head.
    - For big files, list the functions with `grep -n "^def "`.
-4. Check whether the local branch matches the PR head. If it's ahead (unpushed commits), offer to review it as is in Q1, and size it with `git diff --stat origin/<base>...HEAD`. Call the commit you review the *review commit*; every line number refers to it.
+4. Check whether the local branch matches the PR head. If it's ahead (unpushed commits), offer to review the local commits in Q1, and size them with `git diff --stat origin/<base>...HEAD`. Call the commit you review the *review commit*; every line number refers to it.
+   Save the output of `git status --short` in the user's checkout to `{REVIEW_DIR}/checkout_status.txt`. It is compared at the end, to show the review changed nothing there.
 5. Check the local environment: the Python and Hail version, and the gnomad_methods version and commit. Compare them with what the PR needs (CI config, requirements, any functions it imports from gnomad_methods).
    Pick the one gnomad_methods commit the PR will run with (usually `main`; a branch, if the PR depends on an unmerged gnomad_methods PR). Reviewers read only that copy; if the local checkout is on a different commit, note that a worktree at that commit is needed (made in Phase 2).
+6. If the PR description says this skill already ran, do the full review anyway. Don't shrink the plan or skip an area, and never tell a reviewer to leave something out because an earlier run covered it. What the earlier run found is used later, when you rank the findings (Phase 5), not to decide what gets looked at. It can also help you run this review better, for example by pointing reviewers at the areas where the earlier run found problems.
 
 ## Phase 1: Present the plan and ask
 
@@ -78,12 +87,12 @@ Tell the user:
 - The cost: many agents, heavy on tokens, and it takes a while.
 
 Then ask, giving your recommended answer for each. Skip any question the invocation options already answered.
-1. **Checkout.** Fast-forward the local branch to the PR head, use a separate worktree at the PR head, or, if the local branch is ahead, review it as is? Reviewing local commits means line numbers match GitHub only after they're pushed.
+1. **Which commit.** Only ask this if the local branch is ahead of the PR head: review the PR head, or the local commits? Reviewing local commits means line numbers match GitHub only after they're pushed, and uncommitted changes are never included. Either way the review runs in a separate worktree, not in the user's checkout.
 2. **Tests.** Static review only (no Hail is run at all: High findings are confirmed by reading the code, tagged `[code]`, and the write-up says no repro was run), or set up a separate venv and run the tests and local repros (local Spark, hand-built Tables only)?
 3. **Scope.** Everything, including tests, docs and config, or source code only?
 4. **Reviewer models.** The defaults (recommended), all Opus, all Fable, or set each part? In the plan, show which areas get which model under the defaults.
-5. **Second opinion on High and Medium findings.** No, or yes with Fable (recommended) or Sonnet checking the Opus findings? Each costs one extra agent per finding.
-   If yes, also ask whether to cover High and Medium (default) or High only.
+5. **Second opinion on the findings.** No, or yes with Fable (recommended) or Sonnet checking the Opus findings? Each costs one extra agent per finding.
+   If yes, also ask which findings to cover: High and Medium (default), High only, or every finding, Low included. Covering every finding costs the most, since most findings are Low.
 6. **Findings.** All at once in the chat summary, or one at a time, each shown when they ask for the next? Reading a long list of findings is tiring; one at a time keeps each one in focus. `REVIEW.md` is written in full either way.
 
 AskUserQuestion takes at most 4 questions per call. If more than 4 are still open, put the second-opinion and findings questions in a short follow-up call. If the user chooses to set each part, ask one question per part (`core`, `pipeline`, `tests`, `docs`; options Opus, Sonnet, Fable) in their own follow-up call.
@@ -92,12 +101,12 @@ Wait for answers.
 
 ## Phase 2: Setup
 
-1. **Check out the review commit** the way the user chose; a worktree goes under `{REVIEW_DIR}/repo`. Record its short SHA. `{REPO_PATH}` in the brief is wherever the review commit is checked out, and the call map, tests and repros all run from there. If the gnomad_methods commit the PR runs with isn't the local checkout's, make a worktree for it under `{REVIEW_DIR}/gnomad_methods` and point `{GNOMAD_METHODS_PATH}` at it.
+1. **Check out the review commit in a separate worktree** at `{REVIEW_DIR}/repo` (`git worktree add --detach`), never in the user's own checkout. Record its short SHA. `{REPO_PATH}` in the brief is that worktree, and the call map, tests and repros all run from there. If the gnomad_methods commit the PR runs with isn't the local checkout's, make a worktree for it under `{REVIEW_DIR}/gnomad_methods` and point `{GNOMAD_METHODS_PATH}` at it.
 2. **Test environment**, if approved:
    - Create the venv in `{REVIEW_DIR}/venv` with `uv venv --python <CI's version>` (or `python -m venv` if uv isn't installed). If the repo has no CI config, use the Python and Hail versions of the user's environment.
    - Install in the same order CI does (or the repo's `requirements*.txt` if there is no CI), then check that `hl.version()` matches CI's Hail.
    - Check whether gnomad_methods excludes the Hail version CI installs (e.g. `hail!=0.2.139` in its `requirements.txt`). That's a finding by itself.
-3. **Run the tests**, if the repo has a `tests/` directory. Run them in the background, and force the local backend:
+3. **Run the tests**, if the user approved running them (Q2) and the repo has a `tests/` directory. With a static review, skip this step and say in the write-up that no tests were run. Run them in the background, and force the local backend:
    ```bash
    HAIL_QUERY_BACKEND=spark \
    PYSPARK_SUBMIT_ARGS="--conf spark.driver.bindAddress=127.0.0.1 --conf spark.driver.host=127.0.0.1 --driver-memory 4g pyspark-shell" \
@@ -105,13 +114,20 @@ Wait for answers.
    ```
    Report passed, failed, skipped, xfail and xpass counts. Explain every skip; a wrong environment shows up as skips, not failures. Zero xfail means any bug found is either untested or locked in by a test.
 4. **Run CI's lint commands**, copied from `.github/workflows/ci.yml`, or the pre-commit hooks if the repo has those but no CI. Also run pylint once with warnings enabled, to spot dead code.
-5. **Build the call map.** This skill's `callmap.py` does it; run it from the PR repo root:
+   **Never let one of these change a file in `{REPO_PATH}`.** Some CI steps and most pre-commit hooks format in place, which breaks the read-only rule, moves line numbers off the review commit, and leaves a worktree that Phase 8 can't remove.
+   - Run each formatter in its check or diff mode (`black --check`, `isort --check-only`, `autopep8 --diff`). If you aren't sure a command has one, skip it and say so in the write-up.
+   - Run pre-commit hooks only on a copy of the repo under `{REVIEW_DIR}/scratch`.
+   - Set the environment variables the CI job sets. In a repo whose `.Rprofile` activates renv, any `Rscript` call installs renv into the checkout unless `RENV_CONFIG_AUTOLOADER_ENABLED=false` is set, as gnomad-constraint's CI does.
+   - Afterwards, check `git -C {REPO_PATH} status --short` is empty.
+5. **Build the call map.** This skill's `callmap.py` does it; run it from `{REPO_PATH}`:
    ```bash
    python ${CLAUDE_SKILL_DIR}/callmap.py <src files...> --split <big_file>:<line>,<line> > {REVIEW_DIR}/callmap.txt
    ```
-   It lists every function used across areas, with callers as `file:line(function)`, including tests.
+   It lists every function used across areas, with every caller as `file:line(function)`, including tests. A count such as `x3` follows when one function uses the name more than once.
 6. **Write the brief.** Copy `${CLAUDE_SKILL_DIR}/reviewer_brief.md` to `{REVIEW_DIR}/brief.md` and fill in every placeholder.
    With no review venv, point `{PYTHON}` and `{HAIL_SRC}` at the user's existing Hail environment.
+
+Keep everything the review creates under `{REVIEW_DIR}`, so Phase 8 can find it: scratch copies of the repo for breaking code on purpose, extracted files and repro output go in `{REVIEW_DIR}/scratch`. If you fetch a PR into a named ref, note the ref in the ledger.
 
 ## Phase 3: Reviewer agents
 
@@ -151,6 +167,24 @@ Don't trust agent output by itself; mistakes come back sounding just as confiden
 - **For "this test can't catch X" claims, break the code on purpose.** Monkeypatch the function with the logic removed (`inspect.getsource` → edit → `exec`), and show that the test still passes.
 - Drop or downgrade anything that doesn't hold, or whose trigger can't happen on real data or a normal run. List each dropped finding in a few words under "Considered, not raised". Fix wrong line numbers.
 
+**Then decide whether each finding is worth raising.** The checks above show a finding is real, not that it matters. For every finding, Low included, answer three questions and write the answers in the ledger:
+
+1. **Does the author already know and document it?** Search the PR description, the READMEs and docstrings in the PR, the gnomad_methods copy the PR runs with, and anything the PR links to. Quote what you find.
+   - **If the PR description records an earlier AI review,** check each finding against it here. Reviewers report what they find whatever that review said; this is where it counts.
+   - **It says the finding was fixed:** check the fix. If it holds, don't raise the finding; list it under "Considered, not raised" as already addressed. If it doesn't hold, raise it and say what's still missing.
+   - **It says the author declined or deferred it:** judge the finding on its merits. If you keep it, say in the finding that the author declined it and their reason, and downgrade it if the reason holds.
+2. **Is anything wrong today, on a normal run?** Not after some later edit.
+3. **If it went wrong, would it be loud or silent?** A crash or a failed check on the first `--test` run is loud. A wrong number or a stale output with no error is silent.
+
+- **Already documented:** drop it, or keep a Low that asks only for what's missing, such as a pointer in a docstring.
+- **Correct today and loud on failure:** Low at most, and usually left out.
+- **Medium** needs something wrong today, or a silent wrong result on a run a user would really do.
+- **A missing test is ranked by what it would cover:** Medium for critical logic, Low for an edge case; the brief defines both. Check the reviewer's call yourself: it is critical only if every normal run goes through that logic and a regression there would silently change a result.
+- **Read a doc sentence in its most reasonable sense** before calling it wrong. If a fair reader wouldn't be misled, it's a clarity suggestion at most.
+- **When the evidence is the author's own analysis or results, read the whole row and section.** Report what points the other way too, and don't recommend a fix on one favourable number.
+- **Check each anchor.** "Comment on" is the line where the change you're asking for would be made, and it must be in the diff. It isn't the line where a working check happens to sit, or where a reviewer first noticed the topic.
+- **For a test gap you keep, write the fix and run it** (unless the user chose static review only): the fixture rows or assertion to add, as a GitHub `suggestion` block, shown to pass on the current code and to fail when the code is broken. If it isn't worth that, it probably isn't worth raising.
+
 ## Phase 6: Check every High finding end to end (always), and get second opinions
 
 Do steps 1–3 and 5 for each High finding before presenting results, and step 4 once for every finding in second-opinion scope, even with no High findings.
@@ -164,13 +198,14 @@ Do steps 1–3 and 5 for each High finding before presenting results, and step 4
    - Monkeypatch fixture constants to add the case you need.
    - Checkpoint intermediate Tables to `{REVIEW_DIR}/repros/` so a failed later step doesn't redo everything.
 3. **Test CI and runtime claims with controlled comparisons**, e.g. the same suite at two heap sizes, or on two Hail versions.
-4. **Second opinion (only if the user asked for one).** For each finding in scope, start one fresh agent on a different model from its finder: the user's choice (Fable by default, or Sonnet) for Opus findings, Opus for the rest. Record the result in that finding's "Second opinion" bullet.
+4. **Second opinion (only if the user asked for one).** For each finding in scope, start one fresh agent on a different model from its finder: the user's choice (Fable by default, or Sonnet) for Opus findings, Opus for the rest. Record the result in the ledger; it goes into that finding's "Second opinion" bullet when `REVIEW.md` is written in Phase 7.
    - Launch them all in one message, with `subagent_type: general-purpose`.
    - **Give it the code, not the conclusion.** Include the repo path, the review commit SHA, the file:line and function, and a neutral question about behavior. Don't include the finding, the draft comment, or what you expect. For example:
      > In `get_exomes_observed_and_possible` (`constraint.py:434-541`), what do `observed_variants` and `possible_variants` come out as for an exome variant that has a non-empty filter set and AF 0.2, with `max_af=0.001`? Compare that with an unfiltered variant at the same AF. Trace through any gnomad_methods functions it calls, and answer with file:line evidence.
+   - **Then ask whether it's worth raising.** Agreement on the mechanism says nothing about importance. In the same prompt, after the neutral question, ask where the PR description, the docs in the PR and gnomad_methods already cover that behavior, whether anything is wrong on a normal run, and whether a failure would be loud or silent. Don't give it your answers.
    - Point it to the "Hard rules" section of `{REVIEW_DIR}/brief.md`: read-only, no Hail, no GCS.
    - **If it disagrees, re-check the code yourself.** Report the disagreement to the user rather than quietly choosing a side.
-5. **Update `REVIEW.md` under each High finding:**
+5. **Record in the ledger, for each High finding,** what goes under it in `REVIEW.md`:
    - a "Verified end to end" bullet with the input and the output;
    - a "Correction" bullet if the claim got narrower, along with a rewritten draft comment;
    - a "Severity note" if it's a non-default path or depends on intent.
@@ -178,16 +213,39 @@ Do steps 1–3 and 5 for each High finding before presenting results, and step 4
 
 ## Phase 7: Write up
 
+- **First check the user's checkout is unchanged.** Run `git status --short` there and compare it with `{REVIEW_DIR}/checkout_status.txt`. If anything is new, tell the user what and where before anything else, and don't delete it without asking.
 - Write `{REVIEW_DIR}/REVIEW.md` using `${CLAUDE_SKILL_DIR}/review_template.md`, with sections High, Medium, Low (grouped by area), Nit, open questions for the author, considered-not-raised, and checked-and-fine.
-- Every finding gets a location, the function name, a short "what", and a draft comment.
+- Copy the Phase 6 results from the ledger into each finding: verified end to end, second opinion, correction and severity note.
+- Every High, Medium and Low finding gets a location, the function name, a short "what", what the author already says about it, and a draft comment. A Nit is one line with its location.
 - Mark lines that aren't in the diff, and files the PR doesn't touch (those need a general comment).
 - Fill in the "Models" line in the header: the coordinator model, which reviewers ran on which model, and whether a second opinion was run.
 - **Chat summary:**
   - one opening line with the counts and the file path;
   - what was run, including the models used;
-  - the High findings with full draft comments;
-  - the Medium findings as a table (location, issue);
+  - the High and Medium findings in full, one after another, not as a table. For each: what the code does, what goes wrong and when, what the author already says, the request or question itself, the full file path and line, and the full draft comment. Never leave the ask as a label such as "question for the author";
   - the Low and Nit findings as counts plus the main themes;
+  - which findings you'd post, which are optional, and which you'd leave out, with one reason each;
   - decisions that belong to the author;
-  - a cleanup note for the venv and any worktrees under `{REVIEW_DIR}` (worktrees need `git worktree remove`).
-- **If the user chose one finding at a time:** give the opening line, what was run, and the counts, then the first High finding with its full draft comment, and stop. Show the next finding, in ranked order, each time they ask; after the last Medium, offer the Low and Nit findings as a list. Close with the author's decisions and the cleanup note.
+  - what the review left on disk and how big it is, and that you'll clean it up when they say they're done (Phase 8).
+- **Give the full file path and line with every draft comment, every time.** If a comment's wording, anchor or priority changes after you've shown it, or a finding is dropped, say so with the old and the new file and line, and print the full comment again. The user may already have pasted the earlier one.
+- **If the user chose one finding at a time:** give the opening line, what was run, and the counts, then the first High finding with its full draft comment, and stop. Show the next finding, in ranked order, each time they ask; after the last Medium, offer the Low and Nit findings as a list. Close with the author's decisions and the cleanup offer (Phase 8).
+
+## Phase 8: Clean up (when the user is done)
+
+A review leaves a venv of about 1 GB, git worktrees and scratch copies behind. A worktree is registered in its repo's `.git`, so deleting the directory isn't enough: the entry stays until `git worktree remove` or `git worktree prune`.
+
+- **Don't clean up on your own.** The user keeps reading `REVIEW.md` and asking about findings after the summary. Offer once they say they're done, or when they run `/gnomad-pr-review cleanup`.
+- **List what's there first:**
+  - the size of `{REVIEW_DIR}` (`du -sh`) and what's in it;
+  - every worktree under it, from `git worktree list` in the PR repo and in gnomad_methods;
+  - anything the review created outside `{REVIEW_DIR}`: scratch files a reviewer wrote elsewhere, and the refs noted in `{REVIEW_DIR}/ledger.md`. Read the ledger for these, since in a later session you won't remember them, and do it before the directory is deleted;
+  - stale worktree entries from earlier reviews (marked `prunable` in `git worktree list`).
+- **Ask what to do:** clean up and keep `REVIEW.md` (recommended), clean up everything, or leave it. If they keep `REVIEW.md`, ask where to copy it; don't put it inside a repo unless that path is ignored there.
+- **Then, in this order:**
+  1. Copy out `REVIEW.md` if they're keeping it.
+  2. Run `git -C <repo> worktree remove <path>` for each worktree under `{REVIEW_DIR}`. If git refuses because the worktree has changes, stop and tell the user; never use `--force`.
+  3. Run `git -C <repo> worktree prune` in each repo you listed. It only drops entries whose directory is already gone.
+  4. Delete `{REVIEW_DIR}`.
+  5. Delete the files and refs from outside `{REVIEW_DIR}` that the user agreed to, naming each one.
+- **Only remove what a review created.** Never touch the user's branches, their own worktrees, or a `/tmp/pr*_review` directory they didn't pick.
+- Finish with one line on what was removed and what was kept, with the path of the kept `REVIEW.md`.
