@@ -75,7 +75,7 @@ The user picks `opus`, `sonnet` or `fable` for each part:
    Save the output of `git status --short` in the user's checkout to `{REVIEW_DIR}/checkout_status.txt`. It is compared at the end, to show the review changed nothing there.
 5. Check the local environment: the Python and Hail version, and the gnomad_methods version and commit. Compare them with what the PR needs (CI config, requirements, any functions it imports from gnomad_methods).
    Pick the one gnomad_methods commit the PR will run with (usually `main`; a branch, if the PR depends on an unmerged gnomad_methods PR). Reviewers read only that copy; if the local checkout is on a different commit, note that a worktree at that commit is needed (made in Phase 2).
-   Do the same for gnomad_qc if the PR imports from it. If it doesn't, delete the gnomad_qc line from the brief.
+   Do the same for every other gnomAD repo the PR imports from, gnomad_qc for example. The brief has one line for these: repeat it for each repo, or delete it if there are none.
 6. If the PR description says this skill already ran, do the full review anyway. Don't shrink the plan or skip an area, and never tell a reviewer to leave something out because an earlier run covered it. What the earlier run found is used later, when you rank the findings (Phase 5), not to decide what gets looked at. It can also help you run this review better, for example by pointing reviewers at the areas where the earlier run found problems.
 
 ## Phase 1: Present the plan and ask
@@ -103,19 +103,19 @@ Wait for answers.
 
 ## Phase 2: Setup
 
-1. **Check out the review commit in a separate worktree** at `{REVIEW_DIR}/repo` (`git worktree add --detach`), never in the user's own checkout. Record its short SHA. `{REPO_PATH}` in the brief is that worktree, and the call map, tests and repros all run from there. If the gnomad_methods commit the PR runs with isn't the local checkout's, make a worktree for it under `{REVIEW_DIR}/gnomad_methods` and point `{GNOMAD_METHODS_PATH}` at it. Do the same for gnomad_qc, with `{REVIEW_DIR}/gnomad_qc` and `{GNOMAD_QC_PATH}`, if the PR imports from it.
+1. **Check out the review commit in a separate worktree** at `{REVIEW_DIR}/repo` (`git worktree add --detach`), never in the user's own checkout. Record its short SHA. `{REPO_PATH}` in the brief is that worktree, and the call map, tests and repros all run from there. If the gnomad_methods commit the PR runs with isn't the local checkout's, make a worktree for it under `{REVIEW_DIR}/gnomad_methods` and point `{GNOMAD_METHODS_PATH}` at it. Do the same for every other gnomAD repo the PR imports from, gnomad_qc for example: make a worktree under `{REVIEW_DIR}/<repo>` if its local checkout isn't on the commit the PR runs with, and put that path on the repo's line in the brief. `{OTHER_REPO_PATHS}` is those repos' paths joined with `:`.
 2. **Test environment**, if approved:
    - Create the venv in `{REVIEW_DIR}/venv` with `uv venv --python <CI's version>` (or `python -m venv` if uv isn't installed). If the repo has no CI config, use the Python and Hail versions of the user's environment.
    - Install in the same order CI does (or the repo's `requirements*.txt` if there is no CI), then check that `hl.version()` matches CI's Hail.
    - Check whether gnomad_methods excludes the Hail version CI installs (e.g. `hail!=0.2.139` in its `requirements.txt`). That's a finding by itself.
 3. **Run the tests**, if the user approved running them (Q2) and the repo has a `tests/` directory. With a static review, skip this step and say in the write-up that no tests were run. Run them in the background, and force the local backend:
    ```bash
-   PYTHONPATH={GNOMAD_METHODS_PATH}:{REPO_PATH} \
+   PYTHONPATH={GNOMAD_METHODS_PATH}:{OTHER_REPO_PATHS}:{REPO_PATH} \
    HAIL_QUERY_BACKEND=spark \
    PYSPARK_SUBMIT_ARGS="--conf spark.driver.bindAddress=127.0.0.1 --conf spark.driver.host=127.0.0.1 --driver-memory 4g pyspark-shell" \
    python -m pytest -q -rfEsxX --durations=10 -p no:cacheprovider
    ```
-   `PYTHONPATH` replaces any value from the user's shell, so the tests import the gnomad_methods copy the reviewers read and the repros use, not a checkout the shell happens to list first.
+   `PYTHONPATH` replaces any value from the user's shell, so the tests import the copies of gnomad_methods and the other repos that the reviewers read and the repros use, not a checkout the shell happens to list first. Leave `{OTHER_REPO_PATHS}` and its colon out when the PR imports from no other repo.
    Report passed, failed, skipped, xfail and xpass counts. Explain every skip; a wrong environment shows up as skips, not failures. Zero xfail means any bug found is either untested or locked in by a test.
 4. **Run CI's lint commands**, copied from `.github/workflows/ci.yml`, or the pre-commit hooks if the repo has those but no CI. Also run pylint once with warnings enabled, to spot dead code.
    **Never let one of these change a file in `{REPO_PATH}`.** Some CI steps and most pre-commit hooks format in place, which breaks the read-only rule, moves line numbers off the review commit, and leaves a worktree that Phase 8 can't remove.
@@ -170,7 +170,7 @@ With a static review (Q2), nothing in this phase runs Hail, Spark or pytest. Ski
 - Re-read the code at every cited line. Confirm line numbers with `grep -n`, and confirm in-diff status from the `git diff -U0` hunks.
 - **Check each precondition in the real environment** (`which <tool>`, the installed packages, the files actually in the PR). A finding whose trigger isn't there is ranked by what happens when it is, not by the mechanism; downgrade it if the trigger can't occur on a normal run.
 - **Run repros one JVM at a time.** Batch several into one script so Hail starts once. Print `RESULT ...` lines and grep for them.
-- **Run repros with `PYTHONPATH={GNOMAD_METHODS_PATH}:{REPO_PATH}`**, replacing any existing value, so they import the gnomad_methods copy the reviewers read. Print `gnomad.__path__` first and check that it starts there.
+- **Run repros with `PYTHONPATH={GNOMAD_METHODS_PATH}:{OTHER_REPO_PATHS}:{REPO_PATH}`**, replacing any existing value, so they import the copies the reviewers read. First print `gnomad.__path__`, and the `__path__` of each other repo's package, and check that each starts in its copy.
 - For CI claims, read the logs with `gh run view <id> --log-failed` (read-only). Check that the run's branch has the same tests and config as the PR.
 - **For "this test can't catch X" claims, break the code on purpose.** Monkeypatch the function with the logic removed (`inspect.getsource` → edit → `exec`), and show that the test still passes.
 - Drop or downgrade anything that doesn't hold, or whose trigger can't happen on real data or a normal run. List each dropped finding in a few words under "Considered, not raised". Fix wrong line numbers.
@@ -240,19 +240,19 @@ Do steps 1–3 and 5 for each High finding before presenting results, and step 4
 
 ## Phase 8: Clean up (when the user is done)
 
-A review leaves a venv of about 1 GB, git worktrees and scratch copies behind. A worktree is registered in its repo's `.git`, so deleting the directory isn't enough: the entry stays until `git worktree remove` or `git worktree prune`.
+A review leaves a venv of about 1 GB, git worktrees and scratch copies behind. A worktree is registered in its repo's `.git`, so deleting the directory isn't enough: the entry stays until `git worktree remove` clears it.
 
 - **Don't clean up on your own.** The user keeps reading `REVIEW.md` and asking about findings after the summary. Offer once they say they're done, or when they run `/gnomad-pr-review cleanup`.
 - **List what's there first:**
   - the size of `{REVIEW_DIR}` (`du -sh`) and what's in it;
-  - every worktree under it, from `git worktree list` in the PR repo and in gnomad_methods;
+  - every worktree under it, from `git worktree list --porcelain` in the PR repo, in gnomad_methods and in every other repo a worktree was made for;
   - anything the review created outside `{REVIEW_DIR}`: scratch files a reviewer wrote elsewhere, and the refs noted in `{REVIEW_DIR}/ledger.md`. Read the ledger for these, since in a later session you won't remember them, and do it before the directory is deleted;
-  - stale worktree entries from earlier reviews (marked `prunable` in `git worktree list`).
+  - stale worktree entries from earlier reviews: entries in that output with a `prunable` line and a path under a review directory (`/tmp/*_pr*_review`, or `/tmp/pr*_review` from before the directory was named by repo; macOS shows both as `/private/tmp/...`). A `prunable` entry anywhere else is the user's own worktree, whose directory was moved or is on a drive that isn't mounted. Don't list it for cleanup.
 - **Ask what to do:** clean up and keep `REVIEW.md` (recommended), clean up everything, or leave it. If they keep `REVIEW.md`, ask where to copy it; don't put it inside a repo unless that path is ignored there.
 - **Then, in this order:**
   1. Copy out `REVIEW.md` if they're keeping it.
   2. Run `git -C <repo> worktree remove <path>` for each worktree under `{REVIEW_DIR}`. If git refuses because the worktree has changes, stop and tell the user; never use `--force`.
-  3. Run `git -C <repo> worktree prune` in each repo you listed. It only drops entries whose directory is already gone.
+  3. Run `git -C <repo> worktree remove <path>` for each stale review entry you listed, with the path spelled exactly as `git worktree list` prints it; this clears the entry though its directory is gone. If git refuses, leave the entry and tell the user. Never run `git worktree prune`: it acts on the whole repo, so it would also drop the user's own `prunable` entries.
   4. Delete `{REVIEW_DIR}`.
   5. Delete the files and refs from outside `{REVIEW_DIR}` that the user agreed to, naming each one.
 - **Only remove what a review created.** Never touch the user's branches, their own worktrees, or a `/tmp/*_pr*_review` directory they didn't pick.

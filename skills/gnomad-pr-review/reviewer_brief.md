@@ -24,7 +24,7 @@ this repo" if there is none). Agents read the filled-in copy, not this template.
 
 ## Code outside this repo that the PR depends on (read it, don't guess)
 - gnomad_methods: `{GNOMAD_METHODS_PATH}`, at commit `{GNOMAD_METHODS_SHA}`. Read only this copy.
-- gnomad_qc: `{GNOMAD_QC_PATH}`, at commit `{GNOMAD_QC_SHA}`. Read only this copy.
+- {OTHER_REPO}: `{OTHER_REPO_PATH}`, at commit `{OTHER_REPO_SHA}`. Read only this copy.
 - Hail source, for checking semantics: `{HAIL_SRC}` (Hail {HAIL_VERSION}).
 
 When your code calls a gnomad_methods (or other external) function, open it and check what it really does with the arguments passed: argument order, defaults, how it handles missing values, which index it uses, what fields it returns.

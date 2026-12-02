@@ -68,7 +68,7 @@ The symlinks point into the checkout, so that is all. Re-run
   active in every repo on the machine, so the prefix keeps them out of the way
   elsewhere.
 - Say in the description that the skill is for gnomAD repos, and make it work
-  in all six. Check the repo's `CLAUDE.md`, or for the file in question,
+  in every one. Check the repo's `CLAUDE.md`, or for the file in question,
   before relying on a `tests/` directory, a `.github/release.yml` or a public
   API; only gnomad_methods has all three.
 - Reference another skill by telling Claude to call the Skill tool with its
