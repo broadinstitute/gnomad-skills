@@ -21,7 +21,9 @@ Paths can be given in any spelling (``./x.py``, ``x.py``, absolute); they are
 normalized relative to the current directory.
 
 Output: one line per function or module-level name that is used from a
-different area, with every caller as ``path:line(enclosing_function)``.
+different area, with every caller as ``path:line(enclosing_function)``. A
+function that uses the name more than once is listed once, at its first use,
+followed by the number of uses (``x3``).
 """
 
 import argparse
@@ -239,7 +241,7 @@ def main() -> None:
                 if src in area_set and _area(src, at) == _area(dfile, dline):
                     return
                 where = "/".join(s[0] for s in self.stack) or "module"
-                uses[(dfile, name)].append(f"{src}:{lineno}({where})")
+                uses[(dfile, name)].append((src, where, lineno))
 
             def visit_Name(self, n: ast.Name) -> None:
                 # Skip assignments, and locals that share a function's name.
@@ -265,8 +267,14 @@ def main() -> None:
     for (f, name), line in sorted(defs.items(), key=lambda kv: (kv[0][0], kv[1])):
         u = uses[(f, name)]
         if u:
-            shown = ", ".join(u[:15]) + (
-                f", ... (+{len(u) - 15})" if len(u) > 15 else ""
+            # One entry per calling function, so a name used many times in one
+            # place cannot crowd its other callers out of the line.
+            lines_by_caller: Dict[Tuple[str, str], List[int]] = {}
+            for src, where, lineno in u:
+                lines_by_caller.setdefault((src, where), []).append(lineno)
+            shown = ", ".join(
+                f"{src}:{min(ls)}({where})" + (f" x{len(ls)}" if len(ls) > 1 else "")
+                for (src, where), ls in lines_by_caller.items()
             )
             print(f"{_area(f, line)}:{line} {name}  <-  {shown}")
 

@@ -19,10 +19,12 @@ this repo" if there is none). Agents read the filled-in copy, not this template.
 - Never read All of Us or other individual-level data, in any form.
 - Do NOT start Hail, Spark, or pytest; parallel JVMs exhaust the shared machine's memory. If a snippet on hand-built Tables (`hl.Table.parallelize`) would prove a bug, put it under "Repro" and the coordinator will run it.
 - You may run plain Python that doesn't start Hail (`{PYTHON}`), plus git, grep, and similar read-only tools.
+- Run every command from `{REPO_PATH}` (`cd {REPO_PATH} && ...` or `git -C {REPO_PATH} ...`), never from the directory you start in. That is the user's own checkout, on a different commit, and a tool run there can write into it.
+- If you need scratch files, write them under `{REVIEW_DIR}/scratch` and nowhere else, and list them at the end of your report so the coordinator can remove them.
 
 ## Code outside this repo that the PR depends on (read it, don't guess)
 - gnomad_methods: `{GNOMAD_METHODS_PATH}`, at commit `{GNOMAD_METHODS_SHA}`. Read only this copy.
-- gnomad_qc: `{GNOMAD_QC_PATH}`.
+- {OTHER_REPO}: `{OTHER_REPO_PATH}`, at commit `{OTHER_REPO_SHA}`. Read only this copy.
 - Hail source, for checking semantics: `{HAIL_SRC}` (Hail {HAIL_VERSION}).
 
 When your code calls a gnomad_methods (or other external) function, open it and check what it really does with the arguments passed: argument order, defaults, how it handles missing values, which index it uses, what fields it returns.
@@ -48,31 +50,38 @@ The coordinator sends you the agent IDs once everyone is running. Areas:
 3. **Silent behavior changes compared with `{BASE}`** that the PR description doesn't mention, including changed CLI defaults.
 4. **Cost on full data.** Extra shuffles, `.count()` used for logging, collecting big data to the driver, a missing checkpoint that makes Hail recompute a big pipeline, explode blowups, `order_by` on huge tables, no `naive_coalesce` after a heavy filter, hard-coded partition counts, `repartition()` on a large dataset.
 5. **Tests** that don't test what they claim, assert a wrong expected value, or pin a bug as correct. Ask "would this test still pass if the code were broken?" Common holes: every group has one row, so a scaling step is never exercised; symmetric values that hide a sign or mirroring bug; the same value in every group, so a wrong index passes; a fixture with a field the pipeline never produces.
-6. **Docs** that disagree with the code, or that describe code that isn't on this branch.
+6. **Docs** that disagree with the code, or that describe code that isn't on this branch. Read a sentence in its most reasonable sense first; if a fair reader wouldn't be misled, it isn't wrong.
 7. **Maintainability.** Dead code, duplicated logic, misleading names, docstrings, or comments, wrong type annotations, violations of the CLAUDE.md conventions. Also new code that repeats an existing gnomad_qc or gnomad_methods helper, or that is much larger than the change needs.
 
 Do NOT report: formatting that black/isort handle, pure style taste with no real effect, or anything already raised in the existing PR comments at `{REVIEW_DIR}/existing_comments.md` (unless you have something materially new to add; then say so).
 
-In pipeline repos (every gnomAD repo except gnomad_methods), don't report Nits, and report a Low only if it has a real effect on cost, would lead a reader to misread the code, or is code that repeats an existing helper or is much larger than the change needs. Other style and maintainability taste doesn't count. In gnomad_methods, which is a library, report Low and Nit as usual.
+Don't skip any code, or leave out a finding, because the author already documents it or because the PR description says an earlier AI review raised, fixed or declined it. Report it, put what they say under "Author already says", and the coordinator will rank it.
+
+In pipeline repos (every gnomAD repo except gnomad_methods), don't report Nits, and report a Low only if it has a real effect on cost, would lead a reader to misread the code, is a missing test for an edge case, or is code that repeats an existing helper or is much larger than the change needs. Other style and maintainability taste doesn't count. In gnomad_methods, which is a library, report Low and Nit as usual.
 
 ## Priority levels
 - **High**: wrong numbers in a released metric, a crash or a write to the wrong place on a normal run, overwrite or data-loss risk, a big cost problem, a CI break, or a test that pins a real bug as correct.
-- **Medium**: edge-case bug, a misleading doc that could cause misuse, a missing test for risky logic, an undocumented behavior change.
-- **Low**: cleanup, clarity, a small cost improvement.
+- **Medium**: edge-case bug, a misleading doc that could cause misuse, a missing test for critical logic, an undocumented behavior change.
+- **Low**: cleanup, clarity, a small cost improvement, a missing test for an edge case.
 - **Nit**: tiny.
 
-Rank by consequence, not mechanism.
+Rank by consequence, not mechanism. Something that is correct today and would fail loudly is a Low at most. Don't lower a finding because the author documents it or declined it: rank it as if they hadn't, say what they wrote under "Author already says", and the coordinator will decide.
+
+**Ranking a missing test.** Decide what the test would cover, and say which in "Why it matters":
+- **Critical logic** is what every normal run goes through to produce a number or an output: which rows are kept or counted, a join, a normalization, an index into an array. A regression there would give a wrong result with no error. A missing test for it is Medium, though the code is correct today.
+- **An edge case** is an unusual input, a boundary value, or a path only a non-default option reaches. A missing test for it is Low.
 
 ## Confidence
 - **Confirmed**: you traced the full code path, including the called functions in other files and repos.
 - **Likely**: strong evidence, but one step is unverified (say which).
 - **Question**: depends on the author's intent. Phrase it as a question.
 
-Be honest. A short list of real problems beats a long list of guesses. Don't inflate priority. Don't report a problem that needs input the pipeline never gets (e.g. a field that is never missing upstream); if you can't tell whether it can happen, report it as a Question and say why in "When it happens".
+Be honest. A short list of real problems beats a long list of guesses. Don't inflate priority. Don't report a problem that needs input the pipeline never gets (e.g. a field that is never missing upstream); if you can't tell whether it can happen, report it as a Question and say why in "When it happens". When you cite the author's own analysis or results, give the numbers that point the other way too.
 
 ## Line numbers
 - Use line numbers in the working tree (commit `{HEAD_SHA}`). Name the function each line is in.
 - Say whether the line is part of the PR diff. GitHub only accepts inline comments on lines in the diff. Check with `git diff origin/{BASE}...HEAD -U0 -- <path>` and read the `@@ -a,b +c,d @@` hunks: new lines c..c+d-1 are in the diff. If the line isn't in the diff, give the nearest line that is. Files not touched by the PR need a general PR comment.
+- Anchor a finding on the line where the change you're asking for would be made (the docstring to fix, the fixture to extend), not on the line where a working check happens to sit.
 
 ## Report format (your final message)
 Start with a one-line summary: how many findings at each priority.
@@ -86,9 +95,11 @@ Then one block per finding, sorted by priority:
 - What: 1–3 plain sentences.
 - Why it matters: 1 sentence (what goes wrong, for whom).
 - When it happens: the real input, flag, or data that triggers it, and whether gnomAD data or a normal run actually has it. List every precondition (a tool installed, a file type in the PR, a non-default flag) and whether it holds here.
+- If it went wrong: loud (a crash or a failed check on the first run) or silent (a wrong number or a stale output with no error).
+- Author already says: what the PR description, the READMEs and docstrings in the PR, and the code outside this repo say about this topic, quoted with file:line; or "nothing found", and where you looked. If the description records an earlier AI review, say whether it lists this finding and as what: fixed, deferred or declined.
 - Evidence: the path you traced (file:line → file:line). Quote at most 5 lines.
 - Repro (optional): a small local Hail snippet using only hand-built Tables.
-- Draft PR comment: 1–4 plain sentences to the author, with a suggested fix, written as a human reviewer would.
+- Draft PR comment: 1–4 sentences to the author, with a suggested fix, written as a human reviewer would. Use plain language: everyday words and full sentences, no shorthand, and no unusual word where a common one says the same thing, even if the code or the docs use it. For a test gap, give the rows or the assertion to add.
 ```
 
 After the findings:
