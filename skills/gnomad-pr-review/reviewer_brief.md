@@ -24,7 +24,7 @@ this repo" if there is none). Agents read the filled-in copy, not this template.
 
 ## Code outside this repo that the PR depends on (read it, don't guess)
 - gnomad_methods: `{GNOMAD_METHODS_PATH}`, at commit `{GNOMAD_METHODS_SHA}`. Read only this copy.
-- gnomad_qc: `{GNOMAD_QC_PATH}`.
+- gnomad_qc: `{GNOMAD_QC_PATH}`, at commit `{GNOMAD_QC_SHA}`. Read only this copy.
 - Hail source, for checking semantics: `{HAIL_SRC}` (Hail {HAIL_VERSION}).
 
 When your code calls a gnomad_methods (or other external) function, open it and check what it really does with the arguments passed: argument order, defaults, how it handles missing values, which index it uses, what fields it returns.
@@ -65,7 +65,7 @@ In pipeline repos (every gnomAD repo except gnomad_methods), don't report Nits, 
 - **Low**: cleanup, clarity, a small cost improvement, a missing test for an edge case.
 - **Nit**: tiny.
 
-Rank by consequence, not mechanism. Something the author already documents, or that is correct today and would fail loudly, is a Low at most.
+Rank by consequence, not mechanism. Something that is correct today and would fail loudly is a Low at most. Don't lower a finding because the author documents it or declined it: rank it as if they hadn't, say what they wrote under "Author already says", and the coordinator will decide.
 
 **Ranking a missing test.** Decide what the test would cover, and say which in "Why it matters":
 - **Critical logic** is what every normal run goes through to produce a number or an output: which rows are kept or counted, a join, a normalization, an index into an array. A regression there would give a wrong result with no error. A missing test for it is Medium, though the code is correct today.
