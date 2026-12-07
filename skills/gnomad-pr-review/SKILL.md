@@ -19,13 +19,13 @@ The invocation can also carry options as `key=value` words after the PR:
 
 Any option given here answers the matching Phase 1 question, so don't ask it again. If a value isn't recognized, ask.
 
-If the first word is `cleanup`, don't review anything: go straight to Phase 8. With a PR number, clean up that review's directory; if more than one repo has a review directory for that number, ask which. With none, list every `/tmp/*_pr*_review` directory and every stale worktree entry and ask which to clean up.
+If the first word is `cleanup`, don't review anything: go straight to Phase 8. With a PR number, clean up that review's directory; if more than one review directory matches that number (another repo, or a repeat review's `..._review_2`), ask which. With none, list every `/tmp/*_pr*_review*` directory and every stale worktree entry and ask which to clean up. The trailing `*` picks up the suffixed directories that Phase 0 step 2 offers.
 
 ## How the user wants this done
 
 - **Plan first.** Size up the PR, then tell the user your plan and wait for a go-ahead before starting the review. If the plan changes along the way, tell them.
 - **Read-only.** Never post comments or reviews, never commit or push, never submit to Dataproc or Hail Batch, never run `hailctl`, and never write to GCS. Reading GCS (even small reads) also needs the user's OK first. All of Us or other individual-level data must never be read locally, ever.
-- **Work in the review directory, never in the user's checkout.** The session usually starts in the user's own checkout. The review runs in a separate worktree under `{REVIEW_DIR}`. Once it exists (Phase 2), every command runs from there (`cd {REPO_PATH} && ...` or `git -C {REPO_PATH} ...`), including one-off checks. Before that, Phase 0 reads the PR only through git (`git diff --stat`, `git show origin/<head>:<path>`), which doesn't depend on what the user has checked out, plus `git status`. A tool run from the user's checkout can write into it without being asked: an `.Rprofile`, a cache, a formatter. The only commands that change anything in the user's repo are `git fetch` and `git worktree add`, `remove` and `prune`.
+- **Work in the review directory, never in the user's checkout.** The session usually starts in the user's own checkout. The review runs in a separate worktree under `{REVIEW_DIR}`. Once it exists (Phase 2), every command runs from there (`cd {REPO_PATH} && ...` or `git -C {REPO_PATH} ...`), including one-off checks. Before that, Phase 0 reads the PR only through git (`git diff --stat`, `git show origin/<head>:<path>`), which doesn't depend on what the user has checked out, plus `git status`. A tool run from the user's checkout can write into it without being asked: an `.Rprofile`, a cache, a formatter. The only commands that change anything in the user's repo are `git fetch` and `git worktree add` and `remove`.
 - **One agent per file, and the agents talk.** When one file uses another file's functions, the owning agents check the hand-off with each other.
 - **Ranked output with locations.** Every finding gets a priority, a file:line (at the review commit), the function name, and a draft PR comment.
 - **Raise what matters.** A finding being real isn't enough to raise it. Before anything is presented, check what the author already says about it, whether anything is wrong on a normal run, and whether a failure would be loud or silent (Phase 5). A short list the user can post beats a long one they have to argue down.
@@ -181,7 +181,7 @@ With a static review (Q2), nothing in this phase runs Hail, Spark or pytest. Ski
    - **If the PR description records an earlier AI review,** check each finding against it here. Reviewers report what they find whatever that review said; this is where it counts.
    - **It says the finding was fixed:** check the fix. If it holds, don't raise the finding; list it under "Considered, not raised" as already addressed. If it doesn't hold, raise it and say what's still missing.
    - **It says the author declined or deferred it:** judge the finding on its merits. If you keep it, say in the finding that the author declined it and their reason, and downgrade it if the reason holds.
-2. **Is anything wrong today, on a normal run?** Not after some later edit.
+2. **Is anything wrong today, on a normal run?** Not after some later edit. Check the input that causes the harm, not only the code path: a repro's inputs must be values the real data contains, and a data count must count the harmful case, not every row the code path touches. If a reviewer or second opinion says the trigger may not occur in real data, settle that before ranking.
 3. **If it went wrong, would it be loud or silent?** A crash or a failed check on the first `--test` run is loud. A wrong number or a stale output with no error is silent.
 
 - **Already documented as how the code is meant to behave:** drop it, or keep a Low that asks only for what's missing, such as a pointer in a docstring. A finding that an earlier review recorded as fixed or declined isn't covered by this; it follows the two bullets under question 1.
@@ -213,6 +213,7 @@ Do steps 1–3 and 5 for each High finding before presenting results, and step 4
    - **Then ask whether it's worth raising.** Agreement on the mechanism says nothing about importance. In the same prompt, after the neutral question, ask where the PR description, the docs in the PR and gnomad_methods already cover that behavior, whether anything is wrong on a normal run, and whether a failure would be loud or silent. Don't give it your answers.
    - Point it to the "Hard rules" section of `{REVIEW_DIR}/brief.md`: read-only, no Hail, no GCS.
    - **If it disagrees, re-check the code yourself.** Report the disagreement to the user rather than quietly choosing a side.
+   - **If it says the trigger may not occur in real data, go back to Phase 5 question 2.** The finding was ranked before this answer came in, so settle the doubt and rank it again, even when the second opinion agrees on what the code does.
 5. **Record in the ledger, for each High finding,** what goes under it in `REVIEW.md`:
    - a "Verified end to end" bullet with the input and the output;
    - a "Correction" bullet if the claim got narrower, along with a rewritten draft comment;
@@ -247,7 +248,7 @@ A review leaves a venv of about 1 GB, git worktrees and scratch copies behind. A
   - the size of `{REVIEW_DIR}` (`du -sh`) and what's in it;
   - every worktree under it, from `git worktree list --porcelain` in the PR repo, in gnomad_methods and in every other repo a worktree was made for;
   - anything the review created outside `{REVIEW_DIR}`: scratch files a reviewer wrote elsewhere, and the refs noted in `{REVIEW_DIR}/ledger.md`. Read the ledger for these, since in a later session you won't remember them, and do it before the directory is deleted;
-  - stale worktree entries from earlier reviews: entries in that output with a `prunable` line and a path under a review directory (`/tmp/*_pr*_review`, or `/tmp/pr*_review` from before the directory was named by repo; macOS shows both as `/private/tmp/...`). A `prunable` entry anywhere else is the user's own worktree, whose directory was moved or is on a drive that isn't mounted. Don't list it for cleanup.
+  - stale worktree entries from earlier reviews: entries in that output with a `prunable` line and a path under a review directory (`/tmp/*_pr*_review*`, which includes a suffixed one such as `..._review_2`, or `/tmp/pr*_review` from before the directory was named by repo; macOS shows both as `/private/tmp/...`). A `prunable` entry anywhere else is the user's own worktree, whose directory was moved or is on a drive that isn't mounted. Don't list it for cleanup.
 - **Ask what to do:** clean up and keep `REVIEW.md` (recommended), clean up everything, or leave it. If they keep `REVIEW.md`, ask where to copy it; don't put it inside a repo unless that path is ignored there.
 - **Then, in this order:**
   1. Copy out `REVIEW.md` if they're keeping it.
@@ -255,5 +256,5 @@ A review leaves a venv of about 1 GB, git worktrees and scratch copies behind. A
   3. Run `git -C <repo> worktree remove <path>` for each stale review entry you listed, with the path spelled exactly as `git worktree list` prints it; this clears the entry though its directory is gone. If git refuses, leave the entry and tell the user. Never run `git worktree prune`: it acts on the whole repo, so it would also drop the user's own `prunable` entries.
   4. Delete `{REVIEW_DIR}`.
   5. Delete the files and refs from outside `{REVIEW_DIR}` that the user agreed to, naming each one.
-- **Only remove what a review created.** Never touch the user's branches, their own worktrees, or a `/tmp/*_pr*_review` directory they didn't pick.
+- **Only remove what a review created.** Never touch the user's branches, their own worktrees, or a `/tmp/*_pr*_review*` directory they didn't pick.
 - Finish with one line on what was removed and what was kept, with the path of the kept `REVIEW.md`.
