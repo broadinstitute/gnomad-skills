@@ -7,7 +7,10 @@ are available in every repo and a `git pull` updates them.
 The skills are written for, and used in, gnomad_qc, gnomad_methods,
 gnomad-constraint, gnomad_mnv, regional_missense_constraint and gnomad_chets.
 They work in any gnomAD repo; add a repo to this list, and to the skills'
-descriptions, once the skills have been used there.
+descriptions, once the skills have been used there. The model-invoked skills
+ask before running in a repo with no gnomAD remote, so a repo whose name
+doesn't contain `gnomad` also needs adding to the check at the top of each
+(see `CLAUDE.md`).
 
 ## Skills
 
@@ -20,7 +23,8 @@ description, or by typing their name. User-invoked skills only run when typed.
   multi-agent review of a large Hail pipeline PR, one reviewer agent per file,
   with local repros, end-to-end checks of High findings, and a ranked
   `REVIEW.md` of draft PR comments. Read-only: never posts, never submits to
-  Dataproc or Batch. `/gnomad-pr-review <PR> [model=...] [second-opinion=...]`.
+  Dataproc or Batch.
+  `/gnomad-pr-review <PR> [model=...] [second-opinion=...] [second-opinion-scope=...] [findings=...]`.
   `/gnomad-pr-review cleanup [PR]` removes the venv, worktrees and scratch
   files a review left behind, after asking.
 

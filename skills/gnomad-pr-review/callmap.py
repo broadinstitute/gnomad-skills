@@ -20,25 +20,82 @@ Usage (run from the repo root of the PR being reviewed):
 Paths can be given in any spelling (``./x.py``, ``x.py``, absolute); they are
 normalized relative to the current directory.
 
+A FILE or a default caller that resolves outside the current directory, for
+example through a symlink, is skipped with a note on stderr: in a review those
+names come from the pull request. Only ``--callers`` globs may name files
+elsewhere.
+
+A FILE or a caller whose path holds a control character or a line break is
+skipped the same way, wherever it was named, so that no file name can add
+lines to the output.
+
 Output: one line per function or module-level name that is used from a
 different area, with every caller as ``path:line(enclosing_function)``. A
 function that uses the name more than once is listed once, at its first use,
-followed by the number of uses (``x3``).
+followed by the number of uses (``x3``). A path is always one token: one that
+holds a space, a double quote, a backslash or a non-ASCII character is printed
+as a JSON string (``"my dir/test_a.py":12(test_x)``), much as git quotes such
+a path.
 """
 
 import argparse
 import ast
 import collections
 import glob
+import json
 import os
 import subprocess
 import sys
+import unicodedata
 from typing import Dict, List, Optional, Set, Tuple
 
 
 def _norm(path: str) -> str:
     """Return a path normalized relative to the current directory."""
     return os.path.relpath(os.path.realpath(path))
+
+
+def _quoted(path: str) -> str:
+    """
+    Return a path as one token on one line, for printing.
+
+    A plain path comes back as it is. One that holds a space, a double quote,
+    a backslash, a control character or a non-ASCII character comes back as a
+    JSON string, so it cannot pass for separate words or lines of the output:
+    in a review the pull request chooses the name.
+    """
+    # On Windows the separator is a backslash, which is as plain there as "/".
+    plain = path.replace(os.sep, "/")
+    if plain.isascii() and plain.isprintable() and not set(plain) & set(' "\\'):
+        return path
+    return json.dumps(path)
+
+
+def _skip_control_chars(path: str) -> bool:
+    """
+    Report whether a normalized path holds a control character or a line break.
+
+    A path that does is noted on stderr, so the caller only has to skip it.
+    """
+    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in path):
+        print(
+            f"# skipped {_quoted(path)}: control character or line break in the path",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def _skip_outside_cwd(path: str) -> bool:
+    """
+    Report whether a normalized path lies outside the current directory.
+
+    A path that does is noted on stderr, so the caller only has to skip it.
+    """
+    if path == os.pardir or path.startswith(os.pardir + os.sep):
+        print(f"# skipped {path}: outside the current directory", file=sys.stderr)
+        return True
+    return False
 
 
 def _defs(path: str) -> Dict[str, int]:
@@ -103,13 +160,14 @@ def _local_names(fn: ast.AST) -> Set[str]:
 def _default_callers() -> List[str]:
     """Return git-tracked .py files under cwd, or all .py files outside git."""
     try:
+        # -z ends each path with NUL and turns off git's quoting, so a path
+        # with a space or a non-ASCII character comes back as one whole name.
+        # The output is read as bytes and decoded the way file names are, so
+        # a name that isn't valid in the locale's encoding still opens.
         out = subprocess.run(
-            ["git", "ls-files", "--", "*.py"],
-            capture_output=True,
-            text=True,
-            check=True,
+            ["git", "ls-files", "-z", "--", "*.py"], capture_output=True, check=True
         ).stdout
-        return out.split()
+        return [os.fsdecode(f) for f in out.split(b"\0") if f]
     except (OSError, subprocess.CalledProcessError):
         return glob.glob("**/*.py", recursive=True)
 
@@ -122,7 +180,17 @@ def main() -> None:
     p.add_argument("--callers", nargs="*", default=None)
     a = p.parse_args()
 
-    files = list(dict.fromkeys(_norm(f) for f in a.files))
+    files = []
+    for f in dict.fromkeys(_norm(f) for f in a.files):
+        # A FILE's path is printed as its area's label, so one with a control
+        # character in it is skipped. A FILE also stays under the current
+        # directory, like a default caller: a symlink in the repository must
+        # not get a file elsewhere read.
+        if _skip_control_chars(f) or _skip_outside_cwd(f):
+            continue
+        files.append(f)
+    if not files:
+        p.error("no FILE is left to map: each one was skipped")
     area_set = set(files)
 
     splits: Dict[str, List[int]] = {}
@@ -136,7 +204,7 @@ def main() -> None:
     # Label areas by basename, or by path when two FILEs share a basename.
     base_counts = collections.Counter(os.path.basename(f) for f in files)
     labels = {
-        f: os.path.basename(f) if base_counts[os.path.basename(f)] == 1 else f
+        f: _quoted(os.path.basename(f) if base_counts[os.path.basename(f)] == 1 else f)
         for f in files
     }
 
@@ -171,6 +239,15 @@ def main() -> None:
     for c in globs:
         c = _norm(c)
         if c not in seen and c.endswith(".py"):
+            # A caller's path is printed in the call map, so one with a
+            # control character in it is skipped, wherever it was named.
+            if _skip_control_chars(c):
+                continue
+            # Default callers stay under the current directory: a symlink
+            # that resolves outside it is not followed. Files elsewhere are
+            # scanned only when --callers names them.
+            if a.callers is None and _skip_outside_cwd(c):
+                continue
             seen.add(c)
             callers.append(c)
 
@@ -273,7 +350,8 @@ def main() -> None:
             for src, where, lineno in u:
                 lines_by_caller.setdefault((src, where), []).append(lineno)
             shown = ", ".join(
-                f"{src}:{min(ls)}({where})" + (f" x{len(ls)}" if len(ls) > 1 else "")
+                f"{_quoted(src)}:{min(ls)}({where})"
+                + (f" x{len(ls)}" if len(ls) > 1 else "")
                 for (src, where), ls in lines_by_caller.items()
             )
             print(f"{_area(f, line)}:{line} {name}  <-  {shown}")
