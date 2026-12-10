@@ -20,7 +20,8 @@ description, or by typing their name. User-invoked skills only run when typed.
   multi-agent review of a large Hail pipeline PR, one reviewer agent per file,
   with local repros, end-to-end checks of High findings, and a ranked
   `REVIEW.md` of draft PR comments. Read-only: never posts, never submits to
-  Dataproc or Batch. `/gnomad-pr-review <PR> [model=...] [second-opinion=...]`.
+  Dataproc or Batch.
+  `/gnomad-pr-review <PR> [model=...] [second-opinion=...] [second-opinion-scope=...] [findings=...]`.
   `/gnomad-pr-review cleanup [PR]` removes the venv, worktrees and scratch
   files a review left behind, after asking.
 

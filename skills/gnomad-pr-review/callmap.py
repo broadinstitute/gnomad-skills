@@ -20,6 +20,11 @@ Usage (run from the repo root of the PR being reviewed):
 Paths can be given in any spelling (``./x.py``, ``x.py``, absolute); they are
 normalized relative to the current directory.
 
+A FILE or a default caller that resolves outside the current directory, for
+example through a symlink, is skipped with a note on stderr: in a review those
+names come from the pull request. Only ``--callers`` globs may name files
+elsewhere.
+
 Output: one line per function or module-level name that is used from a
 different area, with every caller as ``path:line(enclosing_function)``. A
 function that uses the name more than once is listed once, at its first use,
@@ -39,6 +44,11 @@ from typing import Dict, List, Optional, Set, Tuple
 def _norm(path: str) -> str:
     """Return a path normalized relative to the current directory."""
     return os.path.relpath(os.path.realpath(path))
+
+
+def _outside(path: str) -> bool:
+    """Return True if a normalized path lies outside the current directory."""
+    return path == os.pardir or path.startswith(os.pardir + os.sep)
 
 
 def _defs(path: str) -> Dict[str, int]:
@@ -123,7 +133,16 @@ def main() -> None:
     p.add_argument("--callers", nargs="*", default=None)
     a = p.parse_args()
 
-    files = list(dict.fromkeys(_norm(f) for f in a.files))
+    files = []
+    for f in dict.fromkeys(_norm(f) for f in a.files):
+        if _outside(f):
+            # A FILE stays under the current directory, like a default caller:
+            # a symlink in the repository must not get a file elsewhere read.
+            print(f"# skipped {f}: outside the current directory", file=sys.stderr)
+            continue
+        files.append(f)
+    if not files:
+        p.error("no FILE lies under the current directory")
     area_set = set(files)
 
     splits: Dict[str, List[int]] = {}
@@ -172,7 +191,7 @@ def main() -> None:
     for c in globs:
         c = _norm(c)
         if c not in seen and c.endswith(".py"):
-            if a.callers is None and c.startswith(os.pardir + os.sep):
+            if a.callers is None and _outside(c):
                 # Default callers stay under the current directory: a symlink
                 # that resolves outside it is not followed. Files elsewhere
                 # are scanned only when --callers names them.
