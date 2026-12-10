@@ -46,9 +46,16 @@ def _norm(path: str) -> str:
     return os.path.relpath(os.path.realpath(path))
 
 
-def _outside(path: str) -> bool:
-    """Return True if a normalized path lies outside the current directory."""
-    return path == os.pardir or path.startswith(os.pardir + os.sep)
+def _skip_outside_cwd(path: str) -> bool:
+    """
+    Report whether a normalized path lies outside the current directory.
+
+    A path that does is noted on stderr, so the caller only has to skip it.
+    """
+    if path == os.pardir or path.startswith(os.pardir + os.sep):
+        print(f"# skipped {path}: outside the current directory", file=sys.stderr)
+        return True
+    return False
 
 
 def _defs(path: str) -> Dict[str, int]:
@@ -135,10 +142,9 @@ def main() -> None:
 
     files = []
     for f in dict.fromkeys(_norm(f) for f in a.files):
-        if _outside(f):
-            # A FILE stays under the current directory, like a default caller:
-            # a symlink in the repository must not get a file elsewhere read.
-            print(f"# skipped {f}: outside the current directory", file=sys.stderr)
+        # A FILE stays under the current directory, like a default caller: a
+        # symlink in the repository must not get a file elsewhere read.
+        if _skip_outside_cwd(f):
             continue
         files.append(f)
     if not files:
@@ -191,11 +197,10 @@ def main() -> None:
     for c in globs:
         c = _norm(c)
         if c not in seen and c.endswith(".py"):
-            if a.callers is None and _outside(c):
-                # Default callers stay under the current directory: a symlink
-                # that resolves outside it is not followed. Files elsewhere
-                # are scanned only when --callers names them.
-                print(f"# skipped {c}: outside the current directory", file=sys.stderr)
+            # Default callers stay under the current directory: a symlink
+            # that resolves outside it is not followed. Files elsewhere are
+            # scanned only when --callers names them.
+            if a.callers is None and _skip_outside_cwd(c):
                 continue
             seen.add(c)
             callers.append(c)

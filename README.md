@@ -7,7 +7,10 @@ are available in every repo and a `git pull` updates them.
 The skills are written for, and used in, gnomad_qc, gnomad_methods,
 gnomad-constraint, gnomad_mnv, regional_missense_constraint and gnomad_chets.
 They work in any gnomAD repo; add a repo to this list, and to the skills'
-descriptions, once the skills have been used there.
+descriptions, once the skills have been used there. The model-invoked skills
+ask before running in a repo with no gnomAD remote, so a repo whose name
+doesn't contain `gnomad` also needs adding to the check at the top of each
+(see `CLAUDE.md`).
 
 ## Skills
 

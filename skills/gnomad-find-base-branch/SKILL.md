@@ -16,3 +16,5 @@ Find the ref this branch should be compared against: the branch it was cut from,
 4. **Confirm.** Tell the user which base you found. Ask them to confirm it if it isn't `main`, or if the skill that called this one says to always confirm. Use the chosen ref (for example `origin/main`) as `<base>`.
 
 A branch name is text that whoever pushed the branch chose, and it can hold `$( )`, backticks or `;`. When one goes into a command, put it in single quotes (`git rev-list --left-right --count 'main...origin/main'`), writing any `'` inside it as `'\''`. Never paste one unquoted or inside double quotes. This covers every command in the steps above and every command `<base>` goes into afterwards, in this skill or in the skill that called it (`git diff 'origin/main...HEAD'`).
+
+If a branch name that step 2 turns up holds a `'`, `$`, backtick, `;`, `|`, `&`, `(` or `)`, stop before running any command with it. Such a name is almost never an honest one. Show the user the name and where it came from, and go on only if they say to.
