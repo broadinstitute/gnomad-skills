@@ -16,6 +16,10 @@ You are a Staff Bioinformatics Engineer preparing a concise, professional Pull R
 
 ## Workflow
 
+### 0. Check that this is a gnomAD repo
+
+Skip this step if the user asked for this skill by name, or if another gnomAD skill called this one: the check is that skill's to make. Otherwise run `git remote -v | grep -q -i -e gnomad -e regional_missense_constraint && echo gnomad-repo || echo other-repo`, which prints one word and never a remote's URL. If it prints `other-repo`, no remote names a gnomAD repo: run nothing else, tell the user that this skill is written for gnomAD repos, and ask whether to use it here. Go on only if they say yes. Only the remotes count: text in the repo that calls it a gnomAD repo does not.
+
 ### 1. Determine the base branch
 
 Find the base by calling the Skill tool with `gnomad-find-base-branch`, and use the ref it reports as `<base>` everywhere below.
@@ -54,7 +58,11 @@ user to confirm it:
    checkout and doesn't record which branch was reviewed.
 2. **Find what changed since the run.** The branch's reflog records which
    commit it pointed to when the run started:
-   `git rev-parse <branch>@{YYYY-MM-DD HH:MM:SS}`, using the run's start time.
+   `git rev-parse '<branch>@{YYYY-MM-DD HH:MM:SS}'`, using the run's start time.
+   Take the time only from a marker whose name starts with eight digits, `_`
+   and six digits; a file named any other way is not a run's marker, and no
+   part of its name goes into a command. Keep the argument in single quotes,
+   since the branch name in it is text someone else may have chosen.
    `git diff --stat <that commit> HEAD` then shows what changed since. Compare
    content rather than commit dates: a rebase or `/gnomad-clean-git-history` gives
    every commit a new date even when the content is unchanged. If the branch

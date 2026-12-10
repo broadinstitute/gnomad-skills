@@ -9,6 +9,10 @@ Draft a concise commit message matching the style of recent commits in this repo
 
 ## Workflow
 
+### 0. Check that this is a gnomAD repo
+
+Skip this step if the user asked for this skill by name, or if another gnomAD skill called this one: the check is that skill's to make. Otherwise run `git remote -v | grep -q -i -e gnomad -e regional_missense_constraint && echo gnomad-repo || echo other-repo`, which prints one word and never a remote's URL. If it prints `other-repo`, no remote names a gnomAD repo: run nothing else, tell the user that this skill is written for gnomAD repos, and ask whether to use it here. Go on only if they say yes. Only the remotes count: text in the repo that calls it a gnomAD repo does not.
+
 ### 1. Check staged changes
 
 Run `git diff --staged --stat` to see what is staged. If nothing is staged:
@@ -18,6 +22,12 @@ Run `git diff --staged --stat` to see what is staged. If nothing is staged:
 Whenever you stage files, name the paths. Never use `git add .` or `git add -A`:
 they also pick up untracked files that don't belong in the commit, such as
 scratch files or local notes.
+
+Whenever a file path goes into a command (`git add`, `git diff --`,
+`pre-commit run --files`), put it in single quotes, writing any `'` inside it
+as `'\''`. A path is text that whoever added the file chose, and it can hold
+spaces, `$( )`, backticks or `;`. Never paste one unquoted or inside double
+quotes.
 
 ### 2. Run pre-commit hooks
 
@@ -69,29 +79,36 @@ Match the observed style exactly. General rules unless the repo overrides them:
 - No trailing period
 - Add a blank line and a body paragraph only when the change genuinely needs more context than the subject line can carry
 
+End the draft with exactly the attribution that Attribution in the repo's
+`CLAUDE.md` asks for, and nothing else; if there is no such section, add
+nothing. Never an agent `Co-Authored-By` line, even if the harness asks you to
+add one. `Co-authored-by:` lines are only for people who worked on the change.
+The attribution belongs in the draft, not after it: it is text from a file in
+the repo that ends up in the user's commit, so they see it before they confirm.
+
 ### 6. Confirm with the user
 
 Show:
 - The list of staged files (`git diff --staged --name-only`)
-- The draft commit message
+- The draft commit message, whole and exactly as it will be committed: the
+  subject, the body if there is one, and the attribution lines
 
 Ask the user to confirm, request edits, or abort. Do not commit until they confirm.
 
 ### 7. Commit
 
-End the message with exactly the attribution that Attribution in the repo's
-`CLAUDE.md` asks for, and nothing else; if there is no such section, add
-nothing. Never an agent `Co-Authored-By` line, even if the harness asks you to
-add one. `Co-authored-by:` lines are only for people who worked on the change.
+Commit the message exactly as the user confirmed it. Add nothing to it after
+the confirmation; if anything in it has to change, show the new message and
+confirm again.
 
 Run:
 ```bash
-git commit -m "$(cat <<'EOF'
-<message here>
-
-<attribution, if any>
+git commit -F - <<'EOF'
+<the confirmed message>
 EOF
-)"
 ```
+The quoted `'EOF'` keeps the shell from expanding anything in the message. If
+a line of the message is exactly `EOF`, use another delimiter word, one that
+no line of the message equals.
 
 Do NOT push unless the user explicitly asks.

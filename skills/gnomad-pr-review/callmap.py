@@ -103,13 +103,14 @@ def _local_names(fn: ast.AST) -> Set[str]:
 def _default_callers() -> List[str]:
     """Return git-tracked .py files under cwd, or all .py files outside git."""
     try:
+        # -z ends each path with NUL and turns off git's quoting, so a path
+        # with a space or a non-ASCII character comes back as one whole name.
+        # The output is read as bytes and decoded the way file names are, so
+        # a name that isn't valid in the locale's encoding still opens.
         out = subprocess.run(
-            ["git", "ls-files", "--", "*.py"],
-            capture_output=True,
-            text=True,
-            check=True,
+            ["git", "ls-files", "-z", "--", "*.py"], capture_output=True, check=True
         ).stdout
-        return out.split()
+        return [os.fsdecode(f) for f in out.split(b"\0") if f]
     except (OSError, subprocess.CalledProcessError):
         return glob.glob("**/*.py", recursive=True)
 
@@ -171,6 +172,12 @@ def main() -> None:
     for c in globs:
         c = _norm(c)
         if c not in seen and c.endswith(".py"):
+            if a.callers is None and c.startswith(os.pardir + os.sep):
+                # Default callers stay under the current directory: a symlink
+                # that resolves outside it is not followed. Files elsewhere
+                # are scanned only when --callers names them.
+                print(f"# skipped {c}: outside the current directory", file=sys.stderr)
+                continue
             seen.add(c)
             callers.append(c)
 
