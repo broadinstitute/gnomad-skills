@@ -24,9 +24,11 @@ Skip this step if the user asked for this skill by name, or if another gnomAD sk
 
 Find the base by calling the Skill tool with `gnomad-find-base-branch`, and use the ref it reports as `<base>` everywhere below.
 
+`<base>` is a branch name: text that whoever pushed the branch chose, and it can hold `$( )`, backticks or `;`. Wherever it or any other branch name goes into a command below, put it in single quotes (`git diff 'origin/main...HEAD'`), writing any `'` inside it as `'\''`. Never paste one unquoted or inside double quotes.
+
 ### 2. Analyze the diff
 
-Run `git diff <base>...HEAD` to understand the full set of changes. Then read the changed files in full — especially any new or modified Python scripts, resource definitions, or config changes.
+Run `git diff '<base>...HEAD'` to understand the full set of changes. Then read the changed files in full — especially any new or modified Python scripts, resource definitions, or config changes.
 
 ### 3. Identify gnomAD-specific context
 
@@ -62,16 +64,17 @@ user to confirm it:
    Take the time only from a marker whose name starts with eight digits, `_`
    and six digits; a file named any other way is not a run's marker, and no
    part of its name goes into a command. Keep the argument in single quotes,
-   since the branch name in it is text someone else may have chosen.
+   writing any `'` in the branch name as `'\''`, since that name is text
+   someone else may have chosen.
    `git diff --stat <that commit> HEAD` then shows what changed since. Compare
    content rather than commit dates: a rebase or `/gnomad-clean-git-history` gives
    every commit a new date even when the content is unchanged. If the branch
    was rebased onto a newer base since, limit the diff to this branch's files
-   (`-- $(git diff --name-only <base>...HEAD)`). If git warns that the log
+   (`-- $(git diff --name-only '<base>...HEAD')`). If git warns that the log
    only goes back to a later date, the reflog can't tell you (the branch is
    newer than the run, or this is a different clone); list the commits dated
    after the run instead
-   (`git log --format='%h %cd %s' --date=format-local:%Y%m%d_%H%M%S <base>..HEAD`)
+   (`git log --format='%h %cd %s' --date=format-local:%Y%m%d_%H%M%S '<base>..HEAD'`)
    and say the dates may reflect a rewrite.
 3. **Ask one question.** Show the run's start time, models, and findings, plus
    what changed since it started. Ask whether that run reviewed this branch,
