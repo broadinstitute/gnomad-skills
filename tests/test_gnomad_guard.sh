@@ -17,7 +17,7 @@ total=0
 
 # The hook's settings would change the outcomes, so the cases run without
 # them.
-unset GNOMAD_SKIP_GUARD GNOMAD_GUARD_RP_BUCKETS
+unset GNOMAD_SKIP_GUARD GNOMAD_GUARD_RP_BUCKETS GNOMAD_GUARD_MAX_WORKERS
 
 # JSON in and out with the standard library, so the tests don't need jq.
 to_json() {
@@ -292,12 +292,60 @@ check ask 'gcloud dataproc clusters create my-cluster --region us-central1' 'no 
 
 echo "== Dataproc: resizes, stops and cancels"
 check pass 'hailctl dataproc modify my-cluster --num-secondary-workers 50'
-check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 200' 'resizes Dataproc cluster my-cluster: 200 workers'
+check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 200' 'modifies Dataproc cluster my-cluster: 200 workers'
 check ask 'gcloud dataproc clusters update my-cluster --num-secondary-workers=150 --region us-central1' '150 workers'
 check ask 'gcloud dataproc clusters delete my-cluster --region us-central1' 'someone else'
 check ask 'hailctl dataproc stop my-cluster'
 check ask 'cd ~/gnomad_qc && hailctl dataproc stop my-cluster'
 check ask 'gcloud dataproc jobs kill abc123 --region us-central1' 'cancels a Dataproc job'
+check ask 'gcloud dataproc batches cancel my-batch --region us-central1' 'cancels or deletes a Dataproc batch'
+check ask 'gcloud dataproc batches delete my-batch' 'cancels or deletes a Dataproc batch'
+check pass 'git commit -m "Ask before hailctl dataproc stop"'
+check pass 'hailctl dataproc start my-cluster --num-secondary-workers 400 --dry-run'
+check ask "bash -c 'hailctl dataproc stop my-cluster' --dry-run" 'stops or deletes Dataproc cluster'
+check ask 'gcloud dataproc clusters delete my-cluster --dry-run' 'stops or deletes Dataproc cluster'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 --metadata=a/--dry-run' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 a/--dry-run' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 -- --dry-run' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 "--dry-run"' 'workers'
+check ask "hailctl dataproc start my-cluster --num-workers 400 --labels 'a --dry-run'" 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 --labels --dry-run' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 --dry-run | sh' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 --dry-run > start.sh' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers $N --dry-run' 'worker count'
+check pass 'hailctl dataproc start my-cluster --num-workers 400 --big-executors --dry-run --region us-central1'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 # --dry-run' 'workers'
+check ask 'hailctl dataproc start my-cluster --num-workers 400 --dry-run; sh x' 'workers'
+check ask 'hailctl dataproc modify my-cluster -w400' '400 workers'
+check ask 'hailctl dataproc modify my-cluster -w 2 -p398' '400 workers'
+check ask 'hailctl dataproc modify my-cluster --num-secondary-workers "$N"' 'a worker count gnomad-guard cannot read ($N)'
+check ask 'hailctl dataproc start my-cluster --dry-run $(gcloud dataproc clusters delete other-cluster)' 'stops or deletes Dataproc cluster'
+check ask "hailctl dataproc modify my-cluster --num-secondary-workers 4'00'" 'a worker count gnomad-guard cannot read'
+check ask 'hailctl dataproc modify my-cluster --max-idle 2d1h' 'more than a day'
+check ask 'hailctl dataproc modify my-cluster --max-idle P2D' 'a --max-idle gnomad-guard cannot read (P2D)'
+check ask 'hailctl dataproc start my-cluster --max-idle 1h30m' 'my-cluster, which bills while it runs'
+
+echo "== Dataproc: worker flags, auto-stop flags and cluster names"
+check ask "$(printf 'hailctl dataproc modify my-cluster \\\n  --num-secondary-workers 400')" '400 workers'
+check ask "$(printf 'hailctl dataproc start my-cluster \\\n  --max-idle 30m')" 'my-cluster, which bills while it runs'
+check ask 'hailctl dataproc modify my-cluster -p 400' '400 workers'
+check ask 'hailctl dataproc start my-cluster -w 2 --n-pre-workers 150 --max-idle 30m' '152 workers'
+check ask 'hailctl dataproc modify my-cluster --no-max-idle' 'removes its auto-stop'
+check ask 'gcloud dataproc clusters update my-cluster --no-max-age' 'removes its auto-stop'
+check ask 'hailctl dataproc modify my-cluster --max-idle 1000h' 'more than a day'
+check ask 'hailctl dataproc start my-cluster --max-idle=2d' 'more than a day'
+check ask 'gcloud dataproc clusters create my-cluster --region us-central1 --delete-max-idle 30m' 'my-cluster, which bills while it runs'
+check ask 'gcloud dataproc clusters create my-cluster --stop-max-idle=30m' 'my-cluster, which bills while it runs'
+check ask 'hailctl dataproc start my-cluster --expiration-time 2026-12-16T00:00:00Z' 'my-cluster, which bills while it runs'
+check ask 'gcloud dataproc clusters delete --region us-central1 my-cluster' 'cluster my-cluster;'
+check ask 'gcloud dataproc clusters delete --quiet my-cluster' 'cluster my-cluster;'
+check ask 'gcloud dataproc clusters create --region=us-central1 my-cluster --max-idle 30m' 'cluster my-cluster,'
+GNOMAD_GUARD_MAX_WORKERS=lots
+export GNOMAD_GUARD_MAX_WORKERS
+check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 150' '150 workers'
+GNOMAD_GUARD_MAX_WORKERS=10
+check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 20' '20 workers'
+unset GNOMAD_GUARD_MAX_WORKERS
 
 echo "== text that is only data: messages, echo and grep arguments, heredocs written to files"
 check pass 'git commit -m "Block git push --force in the hook"'

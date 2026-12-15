@@ -66,8 +66,11 @@ script.
   on a bucket it doesn't know is requester-pays, and settings that bill
   every bucket.
 - **Dataproc:** asks before every cluster start, saying when it has 100+
-  workers or no `--max-idle` or `--max-age`; before a resize to 100+ workers;
-  and before stopping or deleting a cluster or cancelling a job.
+  workers, no `--max-idle`, `--max-age` or `--expiration-time`, or a
+  `--max-idle` over a day; before a change to 100+ workers, a long
+  `--max-idle` or no auto-stop (`--no-max-idle`); and before stopping or
+  deleting a cluster or cancelling a job or batch. A plain
+  `hailctl dataproc ... --dry-run`, with no pipe, redirect or quoting, passes.
 
 It matches the command text, so it also catches spellings that permission
 rules miss, such as `git push origin main --force` or
