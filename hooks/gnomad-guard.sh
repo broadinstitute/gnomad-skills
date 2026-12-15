@@ -65,15 +65,48 @@ cwd=$(field .cwd) || exit 1
 
 
 # ---------------------------------------------------------------------------
-# Secrets: Read, Edit and Write on .env files
+# How to answer
+# ---------------------------------------------------------------------------
+#   block REASON  exit 2, with the reason on stderr for Claude.
+#   ask REASON    print a JSON "ask" decision, whose reason the user sees in
+#                 the permission prompt, and exit.
+block() {
+    echo "Blocked by gnomad-guard: $1." >&2
+    exit 2
+}
+ask() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -cn --arg r "gnomad-guard: $1." \
+            '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}'
+    else
+        # A control character from the command (a carriage return, an
+        # escape) would make the JSON invalid, and an answer Claude Code can't
+        # read lets the call through, so they're dropped.
+        esc=$(printf '%s' "gnomad-guard: $1." | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$esc"
+    fi
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Secrets: Read, Edit and Write on .env and credential files
 # ---------------------------------------------------------------------------
 # A .env file can hold API keys and passwords, and anything Claude reads goes
-# into the transcript. So reading, editing or overwriting .env, .env.local or
-# build.env is blocked; ask the user for the value you need instead.
+# into the transcript. So reading, editing or overwriting .env, .env.local,
+# .envrc or build.env is blocked; ask the user for the value you need instead.
+# Templates meant to be committed (.env.example, .env.sample, .env.template)
+# pass. gcloud's and gsutil's credential files (application default
+# credentials, legacy_credentials, credentials.db, access_tokens.db, .boto)
+# ask, as reading them with cat does.
 case ${path##*/} in
-    .env | .env.* | *.env)
-        echo "Blocked by gnomad-guard: $tool on $path, a .env file, which can hold secrets. Ask the user for what you need from it." >&2
-        exit 2
+    .env.example | .env.sample | .env.template) ;;
+    .env | .env.* | *.env | .envrc)
+        block "$tool on $path, a .env file, which can hold secrets. Ask the user for what you need from it"
+        ;;
+esac
+case /$path in
+    */application_default_credentials.json | */credentials.db | */access_tokens.db | */.boto | */legacy_credentials/*)
+        ask "$tool on $path opens a cloud credential file, and what Claude reads goes into the transcript"
         ;;
 esac
 # Everything below is about Bash commands; any other call passes.
@@ -103,7 +136,9 @@ add_ask() {
 #                 git -c k=v, git --git-dir dir)
 # Every grep starts a process, which adds up over a long command, so tok and
 # gitcmd first check with the shell's own matching that one of the words is
-# there at all. Most parts of most commands name none of them.
+# there at all. Most parts of most commands name none of them. tok also keeps
+# its answers for the part, since many rules ask about the same words
+# (gsutil, gcloud).
 has() { printf '%s' "$s" | grep -Eq -- "$1"; }
 mentions() {
     _found=""
@@ -116,7 +151,17 @@ mentions() {
     [ -n "$_found" ]
 }
 word_start='[[:space:]](\\|[^[:space:]:]*/)?'
-tok() { mentions "$1" && has "$word_start($1)[[:space:]]"; }
+tok() {
+    mentions "$1" || return 1
+    case $tok_yes in *"<$1>"*) return 0 ;; esac
+    case $tok_no in *"<$1>"*) return 1 ;; esac
+    if has "$word_start($1)[[:space:]]"; then
+        tok_yes="$tok_yes<$1>"
+        return 0
+    fi
+    tok_no="$tok_no<$1>"
+    return 1
+}
 gitcmd() {
     mentions git && mentions "$1" \
         && has "${word_start}git([[:space:]]+((-[cC]|--git-dir|--work-tree|--namespace|--config-env)[[:space:]]+[^[:space:]]+|--?[[:alnum:]][[:alnum:]-]*(=[^[:space:]]*)?))*[[:space:]]+($1)[[:space:]]"
@@ -161,6 +206,23 @@ gsutil_billing() {
 
 # `gcloud storage buckets update`, which changes a bucket's settings.
 bucket_update() { tok 'gcloud' && tok 'storage' && tok 'buckets' && tok 'update'; }
+
+# The words of the gcloud command in $s that aren't options or the values
+# of common ones, padded with spaces: `gcloud --project p compute instances
+# delete vm --zone z` gives " compute instances delete vm ". alpha and beta
+# are left out.
+gcloud_words() {
+    printf '%s' "$s" | awk '{
+        for (i = 1; i <= NF; i++) if ($i ~ /(^|\/)gcloud$/) break
+        if (i > NF) exit
+        for (i++; i <= NF; i++) {
+            if ($i ~ /^--(project|account|configuration|verbosity|format|impersonate-service-account|billing-project|flags-file|flatten|trace-token|access-token-file|zone|region|location|filter|limit|sort-by|page-size|member|role|metadata|service-account|scopes|key-file)$/) { i++; continue }
+            if ($i ~ /^-/ || $i ~ /^(alpha|beta)$/) continue
+            printf " %s", $i
+        }
+        print " "
+    }'
+}
 
 # The cluster a Dataproc command in $s names: the first word after start,
 # create, modify, update, stop or delete that isn't an option or an option's
@@ -513,9 +575,40 @@ esac
 
 # Cloud credential files: printing one puts a live credential in the
 # transcript.
-if printf '%s' "$raw" | grep -Eq 'application_default_credentials\.json|legacy_credentials|credentials\.db|access_tokens\.db|\.boto([[:space:]]|$)'; then
-    add_ask "reads cloud credential files"
-fi
+case $raw in *credentials* | *access_tokens* | *.boto*)
+    if printf '%s' "$raw" | grep -Eq 'application_default_credentials\.json|legacy_credentials|credentials\.db|access_tokens\.db|\.boto([[:space:]]|$)'; then
+        add_ask "reads cloud credential files"
+    fi
+    ;;
+esac
+
+# gcloud auth print-access-token (or print-identity-token, or config-helper)
+# prints a live token, and gcloud secrets versions access a secret's value.
+# A token used in a request header (Bearer $(gcloud auth print-access-token))
+# isn't printed unless the command is verbose, but it still asks, saying
+# where it goes: telling a safe destination from an unsafe one would take a
+# full curl and URL parser.
+case $clean in *gcloud*)
+    case $clean in *print-access-token* | *print-identity-token* | *config-helper* | *secrets*)
+        shown=$(printf '%s\n' "$clean" | awk '{
+            t = $0
+            if (gsub(/Bearer[ \t]+\$\(gcloud[ \t]+auth[ \t]+(application-default[ \t]+)?print-access-token\)/, "", t)) {
+                if (t ~ /(^|[^A-Za-z0-9_.\/-])curl[ \t]/ \
+                    && t !~ /[ \t](--verbose|--trace[a-z-]*|--libcurl|-[A-Za-z]*v[A-Za-z]*)([ \t=]|$)/) print "bearer"
+                else print "token"
+            }
+            if (t ~ /print-(access|identity)-token|config-helper/) print "token"
+            if (t ~ /secrets[ \t]+versions[ \t]+access/) print "secret"
+        }')
+        case $shown in
+            *token*) add_ask "prints a live access token into the transcript" ;;
+            *bearer*) add_ask "sends a live gcloud access token with a request; check where it goes" ;;
+        esac
+        case $shown in *secret*) add_ask "prints a secret's value into the transcript" ;; esac
+        ;;
+    esac
+    ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Split the command and check each part
@@ -565,6 +658,8 @@ for seg in $segs; do
     op=${seg%%"$tab"*}
     seg=${seg#*"$tab"}
     s=" $seg "
+    tok_yes=""
+    tok_no=""
     if [ -n "$cd_maybe" ] && [ "$op" != "&&" ]; then
         here=""
         cd_maybe=""
@@ -577,11 +672,14 @@ for seg in $segs; do
     fi
     # The gs:// path to name in a reason, and what kind of data it holds.
     p=""
+    rel=""
     what="GCS data"
     case $s in
         *gs://*)
-            p=$(gs_path "$s")
-            has "$release" && what="gnomAD release data"
+            if mentions 'gsutil|gcloud|hadoop|hdfs'; then
+                p=$(gs_path "$s")
+                has "$release" && rel=1 && what="gnomAD release data"
+            fi
             ;;
     esac
 
@@ -871,7 +969,7 @@ for seg in $segs; do
     # iam set or ch. Reading from a release path passes.
     case $s in
         *gs://*)
-            if tok 'gsutil|gcloud' && has "$release"; then
+            if [ -n "$rel" ] && tok 'gsutil|gcloud'; then
                 dest=$(printf '%s' "$s" | awk -v r="^$release" '{
                     for (i = 1; i <= NF; i++) {
                         if ($i ~ /^[0-9]*[<>]/) { if ($i ~ /^[0-9]*(>|>>|<|<>|>\|)$/) i++; continue }
@@ -1077,25 +1175,66 @@ for seg in $segs; do
     # -----------------------------------------------------------------------
     # IAM decides who can read, write or delete our data, so changing it is
     # blocked: gcloud ... add-iam-policy-binding, remove-iam-policy-binding or
-    # set-iam-policy (projects, buckets), gcloud iam create, delete, update or
-    # enable (roles, service accounts, keys), gsutil iam ch or set. Reading a
-    # policy (get-iam-policy, gsutil iam get) passes.
+    # set-iam-policy (projects, buckets), gcloud iam create, delete, update,
+    # enable, upload or copy (roles, service accounts, keys), gsutil iam ch or
+    # set. Reading a policy (get-iam-policy, gsutil iam get) passes.
     if { tok 'gcloud' && tok 'add-iam-policy-binding|remove-iam-policy-binding|set-iam-policy'; } \
-        || { tok 'gcloud' && tok 'iam' && tok 'create|delete|update|undelete|enable|disable'; } \
+        || { tok 'gcloud' && tok 'iam' && tok 'create|delete|update|undelete|enable|disable|upload|copy'; } \
         || { tok 'gsutil' && tok 'iam' && tok 'set|ch'; }; then
         add_block "changes IAM permissions, which decide who can read, write or delete our data. Ask the user to run it"
     fi
 
-    # A command that touches a .env file (cat .env, source .env.local) can
-    # print secrets into the transcript.
-    if has '[[:space:]/]\.env(\.[^[:space:]/]+)?[[:space:]]|[^[:space:]/]\.env[[:space:]]'; then
-        add_ask "reads or changes a .env file, which can hold secrets"
-    fi
+    # A command that touches a .env file (cat .env, source .envrc) can print
+    # secrets into the transcript. Templates (.env.example, .env.sample,
+    # .env.template) and leaving .env out (rsync --exclude=.env) pass.
+    case $s in *.env*)
+        if printf '%s' "$s" \
+            | sed -E 's/\.env\.(example|sample|template)([[:space:]])/\2/g; s/--(exclude|include)(=|[[:space:]]+)\.env([[:space:]])/\3/g' \
+            | grep -Eq '[[:space:]/<]\.env(rc|\.[^[:space:]/]+)?[[:space:]]|[^[:space:]/]\.env[[:space:]]'; then
+            add_ask "reads or changes a .env file, which can hold secrets"
+        fi
+        ;;
+    esac
 
-    # gcloud auth print-access-token (or print-identity-token) puts a live
-    # credential in the transcript.
-    if tok 'gcloud' && has 'print-(access|identity)-token'; then
-        add_ask "prints a live access token into the transcript"
+    # Project-wide changes that are hard to undo, and access changes outside
+    # IAM, block: deleting a project, unlinking its billing, turning off a
+    # service, org policies, deleting a secret or logs, project-wide VM
+    # metadata (it can turn off OS Login or add SSH keys), the service account
+    # a VM runs as, acting as a service account, and firewall rules, which
+    # BITS sets up. Deleting a VM, disk or snapshot, a transfer that deletes
+    # what it copied, switching gcloud's account or project, and deleting a
+    # budget ask.
+    if mentions 'gcloud'; then
+        gb=""
+        ga=""
+        case $(gcloud_words) in
+            *" projects delete "*) gb="deletes a Google Cloud project" ;;
+            *" billing projects unlink "*) gb="unlinks a project's billing, which stops everything in it" ;;
+            *" services disable "*) gb="turns off a Google Cloud service for the whole project" ;;
+            *" org-policies set-policy "* | *" org-policies delete "* | *" org-policies reset "*)
+                gb="changes an organization policy" ;;
+            *" secrets delete "* | *" secrets versions destroy "*)
+                gb="deletes a secret or a version of one, which can't be brought back" ;;
+            *" logging sinks delete "* | *" logging buckets delete "* | *" logging logs delete "*)
+                gb="deletes logs or where they are sent, which audits rely on" ;;
+            *" compute project-info add-metadata "* | *" compute project-info remove-metadata "*)
+                gb="changes project-wide VM metadata, which can turn off OS Login or add SSH keys" ;;
+            *" compute instances set-service-account "*) gb="changes the service account a VM runs as" ;;
+            *" config set auth/impersonate_service_account "*) gb="makes gcloud act as a service account" ;;
+            *" compute firewall-rules create "* | *" compute firewall-rules update "* | *" compute firewall-rules delete "*)
+                gb="changes firewall rules, which BITS sets up" ;;
+            *" compute instances delete "* | *" compute disks delete "* | *" compute snapshots delete "*)
+                ga="deletes a Compute Engine VM, disk or snapshot, which can't be brought back" ;;
+            *" transfer jobs create "* | *" transfer jobs update "*)
+                case $s in *--delete-from*) ga="sets up a transfer that deletes files after copying them" ;; esac ;;
+            *" auth activate-service-account "*)
+                ga="switches gcloud to a service account, so later commands run with its permissions" ;;
+            *" config set project "* | *" config set core/project "*)
+                ga="changes gcloud's default project, which every later command uses" ;;
+            *" billing budgets delete "*) ga="deletes a billing budget, which warns us before costs run over" ;;
+        esac
+        [ -n "$gb" ] && add_block "$gb. Ask the user to run it"
+        [ -n "$ga" ] && add_ask "$ga"
     fi
 
     # -----------------------------------------------------------------------
@@ -1104,7 +1243,9 @@ for seg in $segs; do
     # Settings only a bucket's owner can change, any of which can lose or
     # expose data. A retention lock can never be undone, so it blocks; the
     # rest ask, saying what the change can cost.
-    b=$(printf '%s' "$s" | grep -Eo 'gs://[^[:space:]/]+' | head -n 1)
+    b=${p# (gs://}
+    b=${b%%[/)]*}
+    b=${b:+gs://$b}
     if { tok 'gsutil' && tok 'retention' && tok 'lock'; } \
         || { bucket_update && has '[[:space:]]--lock-retention-period([[:space:]=])'; }; then
         add_block "locks the retention policy on ${b:-a bucket}, which can't be undone: no object can be deleted before it expires, and the bucket can't be deleted. Ask the user to run it"
@@ -1112,6 +1253,10 @@ for seg in $segs; do
     if { tok 'gsutil' && tok 'lifecycle' && tok 'set'; } \
         || { bucket_update && has '[[:space:]]--lifecycle-file([[:space:]=])'; }; then
         add_ask "sets lifecycle rules on ${b:-a bucket}, which can delete objects in the background"
+    fi
+    if { tok 'gsutil' && tok 'retention' && tok 'set'; } \
+        || { bucket_update && has '[[:space:]]--retention-period([[:space:]=])'; }; then
+        add_ask "sets a retention policy on ${b:-a bucket}: no object can be deleted or overwritten until it is that old"
     fi
     if { tok 'gsutil' && tok 'versioning' && tok 'set' && tok 'off|suspended'; } \
         || { bucket_update && has '[[:space:]](--no-versioning|--clear-soft-delete|--soft-delete-duration)([[:space:]=])'; }; then
@@ -1121,16 +1266,25 @@ for seg in $segs; do
         || { bucket_update && has '[[:space:]]--(no-)?requester-pays([[:space:]=])'; }; then
         add_ask "changes requester-pays on ${b:-a bucket}: off means we pay for everyone's downloads, on breaks free readers"
     fi
-    # ACLs and public access, said more strongly when the change would make
-    # data public (allUsers, public-read, no public-access prevention).
+    # Making data public blocks, as the IAM change that does the same does:
+    # an ACL for allUsers or allAuthenticatedUsers, or a public-read canned
+    # ACL (gsutil acl or defacl, gsutil cp -a, --predefined-acl). Other ACL
+    # changes ask, and so does turning off public-access prevention or uniform
+    # bucket-level access, after which objects can be made public.
+    acl=""
     if { tok 'gsutil' && tok 'acl|defacl' && tok 'set|ch'; } \
-        || { tok 'gcloud' && tok 'storage' && has '[[:space:]](--predefined-acl|--predefined-default-object-acl|--add-acl-grant|--acl-file|--default-object-acl-file)([[:space:]=])'; } \
-        || { bucket_update && has '[[:space:]](--no-public-access-prevention|--no-uniform-bucket-level-access)([[:space:]=])'; }; then
-        if has '[Aa]ll[Uu]sers|[Aa]ll[Aa]uthenticated[Uu]sers|public-?[Rr]ead|--no-public-access-prevention'; then
-            add_ask "can make ${b:-objects} readable by anyone; internal gnomAD data must never be public"
-        else
-            add_ask "changes who can access ${b:-a bucket}"
-        fi
+        || { tok 'gcloud' && tok 'storage' && has '[[:space:]](--predefined-acl|--predefined-default-object-acl|--add-acl-grant|--acl-file|--default-object-acl-file)([[:space:]=])'; }; then
+        acl=1
+    fi
+    if { [ -n "$acl" ] || { tok 'gsutil' && tok 'cp|mv|rsync' && has '[[:space:]]-a[[:space:]]'; }; } \
+        && has '[Aa]ll[Uu]sers|[Aa]ll[Aa]uthenticated[Uu]sers|(public|authenticated)-?[Rr]ead'; then
+        add_block "makes ${b:-objects} readable by anyone; internal gnomAD data must never be public. Ask the user to run it"
+    elif [ -n "$acl" ]; then
+        add_ask "changes who can access ${b:-a bucket}"
+    fi
+    if { tok 'gsutil' && tok 'set' && { { tok 'pap' && tok 'unspecified|inherited'; } || { tok 'ubla|bucketpolicyonly' && tok 'off'; }; }; } \
+        || { bucket_update && has '[[:space:]](--no-public-access-prevention|--no-pap|--public-access-prevention[[:space:]=](unspecified|inherited)|--no-uniform-bucket-level-access|--no-ubla)([[:space:]=]|$)'; }; then
+        add_ask "turns off public-access prevention or uniform bucket-level access on ${b:-a bucket}, so its objects can be made public"
     fi
     if { tok 'gsutil' && tok 'kms' && tok 'encryption' && has '[[:space:]]-[kd][[:space:]]'; } \
         || { bucket_update && has '[[:space:]](--default-encryption-key|--clear-default-encryption-key)([[:space:]=])'; } \
@@ -1174,25 +1328,11 @@ IFS=$old_ifs
 # ---------------------------------------------------------------------------
 # Answer
 # ---------------------------------------------------------------------------
-# Block: exit 2, reasons on stderr for Claude. Ask: a JSON decision whose
-# reason the user sees in the permission prompt. Otherwise pass, silently.
-if [ -n "$blocks" ]; then
-    echo "Blocked by gnomad-guard: $blocks." >&2
-    exit 2
-fi
+# Any block wins over any ask; with neither, the call passes silently.
+[ -n "$blocks" ] && block "$blocks"
 if [ -n "$asks" ]; then
     [ -n "$lost_note" ] \
         && asks="$asks; Claude Code's rewind can bring a file back only if Claude edited it with its own tools in this session"
-    reason="gnomad-guard: this command $asks."
-    if command -v jq >/dev/null 2>&1; then
-        jq -cn --arg r "$reason" \
-            '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}'
-    else
-        # A control character from the command (a carriage return, an
-        # escape) would make the JSON invalid, and an answer Claude Code can't
-        # read lets the call through, so they're dropped.
-        esc=$(printf '%s' "$reason" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')
-        printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$esc"
-    fi
+    ask "this command $asks"
 fi
 exit 0
