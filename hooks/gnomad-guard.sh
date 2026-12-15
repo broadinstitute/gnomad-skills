@@ -3,8 +3,8 @@
 # riskiest commands before they run.
 #
 # What it is: Claude Code runs this script before every tool call that a
-# repo's settings point it at (Bash, Read, Edit and Write). It gets the call as
-# JSON on stdin and answers in one of three ways:
+# repo's settings point it at. It gets the call as JSON on stdin and answers
+# in one of three ways:
 #   block  exit 2, with the reason on stderr. The call doesn't run, and Claude
 #          sees the reason.
 #   ask    exit 0, printing a JSON "ask" decision. You get a permission prompt
@@ -12,15 +12,16 @@
 #   pass   exit 0 with no output. The normal permission rules decide.
 # It never runs, edits or deletes anything itself: it only reads the call.
 #
-# How it reads a command: it splits the command at ; && || | & and drops
-# quotes, so each part is checked on its own and wrappers like
-# `bash -c 'gsutil rm ...'` or `git -C dir push` are still seen. It matches the
-# command text, so it's a seatbelt, not a sandbox: a script that deletes data
-# by itself isn't seen.
+# How it reads a command: it first leaves out text that is only data (see
+# "Leave out what is only data"), then splits the command at ; && || | & and
+# drops quotes, so each part is checked on its own and wrappers like
+# `bash -c 'git push --force'` or `git -C dir push` are still seen. It matches
+# the command text, so it's a seatbelt, not a sandbox: a script that deletes
+# data by itself isn't seen.
 #
 # The rules are in sections below, one per area. Each says what it catches and
 # why, and every rule has cases in tests/test_gnomad_guard.sh, which pre-commit
-# runs. Turning it on in a repo is described in README.md, "Hooks".
+# runs. The areas are listed in README.md, "Hooks".
 #
 # Try it:
 #   echo '{"tool_name":"Bash","tool_input":{"command":"git push origin main --force"}}' | sh hooks/gnomad-guard.sh; echo $?
@@ -28,16 +29,16 @@
 # Settings (environment variables):
 #   GNOMAD_SKIP_GUARD=1        turn the hook off.
 
-[ -n "$GNOMAD_SKIP_GUARD" ] && exit 0
+[ "$GNOMAD_SKIP_GUARD" = 1 ] && exit 0
 
 # ---------------------------------------------------------------------------
 # Read the tool call
 # ---------------------------------------------------------------------------
-# The fields we need: the tool's name, a Bash command, and a file tool's path.
-# jq reads them if it's installed, and python3 otherwise. If neither can read
-# the JSON, exit 1: a hook error, which "onFailure": "block" turns into a
-# blocked call rather than an unchecked one.
-input=$(cat)
+# The fields we need: the tool's name, a Bash command, a file tool's path, and
+# the session's working directory. jq reads them if it's installed, and
+# python3 otherwise. If neither can read the JSON, exit 1: a hook error, which
+# "onFailure": "block" turns into a blocked call rather than an unchecked one.
+input=$(sed '')
 if command -v jq >/dev/null 2>&1; then
     field() { printf '%s' "$input" | jq -r "$1 // empty"; }
 elif command -v python3 >/dev/null 2>&1; then
@@ -55,6 +56,7 @@ fi
 tool=$(field .tool_name) || exit 1
 path=$(field .tool_input.file_path) || exit 1
 cmd=$(field .tool_input.command) || exit 1
+cwd=$(field .cwd) || exit 1
 
 
 # Everything below is about Bash commands; any other call passes.
@@ -77,31 +79,357 @@ add_ask() {
 # Tests on the part of the command being checked, $s (padded with a space at
 # each end, so every word has a space on both sides):
 #   has PATTERN   the part matches an extended regex
-#   tok WORDS     one of WORDS (a|b|c) appears as a whole word
-#   gitcmd SUBS   it's `git SUB` with only options in between (git -C dir, git -c k=v)
+#   tok WORDS     one of WORDS (a|b|c) appears as a whole word: bare, after a
+#                 path (/usr/bin/gsutil) or a backslash (\rm), but not at the
+#                 end of a URL (gs://bucket/rm)
+#   gitcmd SUBS   it's `git SUB` with only options in between (git -C dir,
+#                 git -c k=v, git --git-dir dir)
+# Every grep starts a process, which adds up over a long command, so tok and
+# gitcmd first check with the shell's own matching that one of the words is
+# there at all. Most parts of most commands name none of them.
 has() { printf '%s' "$s" | grep -Eq -- "$1"; }
-tok() { has "[[:space:]/]($1)[[:space:]]"; }
-gitcmd() { has "[[:space:]/]git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--?[[:alnum:]][[:alnum:]-]*(=[^[:space:]]*)?))*[[:space:]]+($1)[[:space:]]"; }
+mentions() {
+    _found=""
+    _ifs=$IFS
+    IFS='|'
+    for _w in $1; do
+        case $s in *"$_w"*) _found=1; break ;; esac
+    done
+    IFS=$_ifs
+    [ -n "$_found" ]
+}
+word_start='[[:space:]](\\|[^[:space:]:]*/)?'
+tok() { mentions "$1" && has "$word_start($1)[[:space:]]"; }
+gitcmd() {
+    mentions git && mentions "$1" \
+        && has "${word_start}git([[:space:]]+((-[cC]|--git-dir|--work-tree|--namespace|--config-env)[[:space:]]+[^[:space:]]+|--?[[:alnum:]][[:alnum:]-]*(=[^[:space:]]*)?))*[[:space:]]+($1)[[:space:]]"
+}
+
+# The absolute form of directory $1, relative to directory $2. Prints nothing
+# and fails when it can't be followed: a variable, cd -, or a relative path
+# from an unknown place.
+abs_dir() {
+    _d=$1
+    case $_d in
+        "~") _d=$HOME ;;
+        "~/"*) _d="$HOME/${_d#\~/}" ;;
+        '$HOME') _d=$HOME ;;
+        '$HOME/'*) _d="$HOME/${_d#\$HOME/}" ;;
+    esac
+    case $_d in
+        '' | -* | *'$'* | *'`'*) return 1 ;;
+        /*) printf '%s' "$_d" ;;
+        *) [ -n "$2" ] || return 1; printf '%s/%s' "$2" "$_d" ;;
+    esac
+}
+
+tab=$(printf '\t')
+nl='
+'
+
+# ---------------------------------------------------------------------------
+# Leave out what is only data
+# ---------------------------------------------------------------------------
+# A commit message that says "git push --force" isn't a force-push, so before
+# the checks:
+#   - A line that ends in a backslash is joined to the next one, so a flag on
+#     a continuation line is checked with its command.
+#   - A heredoc's lines are left out when they're only text: its << is outside
+#     quotes, comments and arithmetic, and its end marker is a plain word; it
+#     feeds cat, tee, git, gh, jq, wc, sort, head or tail, not as a $( ) that
+#     is run as a command; its end marker is quoted or its lines have no $(
+#     or backticks; and the command runs no code (see runs below). If its end
+#     marker never comes, it isn't left out.
+#   - Unless the command runs code, or has a $( or backticks outside a
+#     message, quoted text is blanked when it's a message: after --message,
+#     --title, --body, --notes or --subject, after git's or gh's -m, -t or -b,
+#     or as an argument body=, title= or message= (not a shell variable). So
+#     is quoted text given to echo, printf or grep. Blanking stops at a $( or
+#     backtick inside double quotes, which runs.
+clean=$(printf '%s\n' "$cmd" | awk '
+# s without the quoted text of its messages: after -m, -t, -b, --message,
+# --title, --body, --notes or --subject, or an argument body=, title= or
+# message=, up to a $( or backtick other than $(cat <<. Sets subst when what
+# is left has $(, a backtick, <( or >( outside single quotes; bare to s
+# without any quoted text; and words to what is left without its quotes and
+# backslashes, with ; & | ( ) { } < > and backticks inside quotes made _.
+function skel(s,   i, c, d, st, msg, out) {
+    st = 0; out = ""; subst = 0; bare = ""; words = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1); d = substr(s, i + 1, 1)
+        if (!st && c != sq && c != dq) bare = bare c
+        if (st == 1 && c != sq) { if (!msg) { out = out c; words = words lit(c) }; continue }
+        if (c == "\\") { if (!msg) { out = out c d; words = words lit(d) }; i++; continue }
+        if (st == 2 && c != dq) {
+            if ((c == "`" || (c == "$" && d == "(")) && !(msg && substr(s, i) ~ /^\$\([ \t]*cat[ \t]+<</)) {
+                msg = 0; subst = 1
+            }
+            if (!msg) { out = out c; words = words lit(c) }
+            continue
+        }
+        if (st) { st = 0; out = out (msg ? " " : c); if (msg) words = words " "; continue }
+        if (c == sq || c == dq) {
+            st = (c == sq) ? 1 : 2
+            msg = (out ~ /(^|[ \t])(-m|-am|-t|-b|--message|--title|--body|--notes|--subject)[ \t]+$/ \
+                || out ~ /--(message|title|body|notes|subject)=$/ \
+                || out ~ /[ \t]-[A-Za-z-]+[ \t]+(body|title|message)=$/)
+            if (!msg) out = out c
+            continue
+        }
+        if (c == "`" || (d == "(" && (c == "$" || c == "<" || c == ">"))) subst = 1
+        out = out c; words = words c
+    }
+    return out
+}
+function lit(c) { return index(";&|(){}<>`", c) ? "_" : c }
+# Whether s runs code: names a shell, an interpreter, source, eval or xargs
+# (even as b''ash or b\ash); runs a path (./script, /tmp/x.sh), . file, a
+# $variable, a globbed name (/bin/ba?h) or watch, timeout, su, script, flock,
+# parallel, make or crontab as a command; gives git a -c setting that runs
+# something (an alias, a pager, an editor...); names a file that git or a
+# shell runs later (.git/hooks, .git/config, .gitconfig, .bashrc...); or
+# pipes into anything but a text tool.
+function runs(s,   t, pc, np, j, w, nw, k, x, rest, p) {
+    s = skel(s)
+    t = s; gsub(/["\047\\]/, "", t)
+    if (t ~ /(^|[^A-Za-z0-9_.-])(bash|sh|zsh|dash|ksh|fish|ssh|source|eval|exec|xargs|python[0-9.]*|ipython|Rscript|perl|ruby|node)([^A-Za-z0-9_.-]|$)/) return 1
+    if (tolower(t) ~ /(-c|--config-env)[= \t]+[^ \t]*(alias\.|pager|sshcommand|editor|fsmonitor|hookspath|textconv|external|askpass|proxycommand|program)/) return 1
+    if (tolower(t) ~ /\.git\/(hooks|config)|hookspath|gitconfig|\.(bash|zsh|ksh)rc|\.(bash_)?profile|\.z(profile|env|login)/) return 1
+    np = split(words, pc, /[;&|(){}`]/)
+    for (j = 1; j <= np; j++) {
+        nw = split(pc[j], w, /[ \t]+/)
+        for (k = 1; k <= nw; k++) {
+            x = w[k]
+            if (x == "" || x ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || x ~ /^(then|do|else|elif|if|while|until|sudo|env|command|builtin|nohup|time|nice|!)$/) continue
+            if (x ~ /^\$|^\.$|[\/*?]/ || (x ~ /\[/ && x !~ /^\[\[?$/)) return 1
+            sub(/^.*\//, "", x)
+            if (x ~ /^(watch|timeout|su|script|flock|parallel|make|crontab)$/) return 1
+            break
+        }
+    }
+    rest = bare
+    while ((p = index(rest, "|")) > 0) {
+        rest = substr(rest, p + 1)
+        if (substr(rest, 1, 1) == "|") { rest = substr(rest, 2); continue }
+        x = rest
+        sub(/^&?[ \t]*/, "", x); sub(/[ \t;&|()].*$/, "", x); sub(/^.*\//, "", x)
+        if (x !~ /^(head|tail|wc|sort|uniq|less|more|cut|grep|egrep|fgrep|rg|jq|column|cat|tee|nl|fold|fmt|tr|git|gh)$/) return 1
+    }
+    return 0
+}
+# l with its quoted text and comments turned into "_", keeping its length, so
+# a << in them is not taken for a heredoc. Quotes and $( ) carry over from one
+# command line to the next in ms, mdep and mstk.
+function mask(l,   i, c, d, r, len) {
+    r = ""; len = length(l)
+    for (i = 1; i <= len; i++) {
+        c = substr(l, i, 1); d = substr(l, i + 1, 1)
+        if (ms == 1) { if (c == sq) ms = 0; r = r "_"; continue }
+        if (c == "\\") { r = r (i < len ? "__" : "_"); i++; continue }
+        if (ms == 2) {
+            if (c == dq) ms = 0
+            else if (c == "$" && d == "(") { mstk[++mdep] = 2; ms = 0; r = r "$("; i++; continue }
+            r = r "_"; continue
+        }
+        if (c == sq) { ms = 1; r = r "_"; continue }
+        if (c == dq) { ms = 2; r = r "_"; continue }
+        if (c == "(") mstk[++mdep] = 0
+        else if (c == ")" && mdep > 0) ms = mstk[mdep--]
+        else if (c == "#" && (i == 1 || substr(l, i - 1, 1) ~ /[ \t;&|(]/)) {
+            for (; i <= len; i++) r = r "_"
+            break
+        }
+        r = r c
+    }
+    return r
+}
+# The command a heredoc feeds, from the text t before its <<: "!" when it is
+# in a $( ) that is run as a command, and otherwise the first word after the
+# last ( | ; & or backtick that is not an assignment or a wrapper.
+function feeds(t,   pre, w, nw, k, x) {
+    if (match(t, /\$\([^()]*$/)) {
+        pre = substr(t, 1, RSTART - 1)
+        sub(/.*[(|;&`{]/, "", pre); gsub(/[ \t"]/, "", pre)
+        if (pre == "") return "!"
+    }
+    sub(/.*[(|;&`{]/, "", t)
+    nw = split(t, w, /[ \t]+/)
+    for (k = 1; k <= nw; k++) {
+        x = w[k]; gsub(sq, "", x); gsub(dq, "", x)
+        if (x == "" || x ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || x ~ /^(sudo|env|nohup|time|command|builtin|nice|then|do|else|!)$/) continue
+        sub(/^.*\//, "", x)
+        return x
+    }
+    return ""
+}
+function end_word() {
+    if (w == "") return
+    if (at_cmd && w !~ /^[A-Za-z_][A-Za-z0-9_]*=/ \
+        && w !~ /^(sudo|env|nohup|time|command|builtin|exec|nice|if|then|do|else|elif|while|until|!)$/) {
+        cmd_word = w
+        sub(/^.*\//, "", cmd_word)
+        at_cmd = 0
+    }
+    prev = w
+    w = ""
+}
+function is_data() {
+    if (risky) return 0
+    if (w == "" && prev ~ /^--(message|title|body|notes|subject)$/) return 1
+    if (w == "" && prev ~ /^-(m|am|t|b)$/ && cmd_word ~ /^(git|gh)$/) return 1
+    if (w ~ /^--(message|title|body|notes|subject)=$/) return 1
+    if (w ~ /^(body|title|message)=$/ && !at_cmd) return 1
+    if (cmd_word ~ /^(echo|printf|grep|egrep|fgrep|rg)$/) return 1
+    return 0
+}
+{ sub(/\r$/, ""); line[++n] = $0 }
+END {
+    sq = sprintf("%c", 39)
+    dq = "\""
+
+    # By line: join continuations, and mark each line as a command line
+    # (own 0) or a line of heredoc own[k], ending with its end marker.
+    m = 0; cur = ""; cont = 0; in_body = 0; nd = 0; hd = 0; last = 0; cmds = ""
+    ms = 0; mdep = 0
+    for (i = 1; i <= n; i++) {
+        l = line[i]
+        if (in_body) {
+            t = l
+            if (h_strip[hd]) sub(/^\t+/, "", t)
+            out[++m] = l; own[m] = hd
+            if (t != h_delim[hd]) { if (l ~ /\$\(|`/) h_subst[hd] = 1; continue }
+            h_done[hd] = 1
+            if (hd < last) hd++; else in_body = 0
+            continue
+        }
+        cur = cont ? cur " " l : l
+        if (match(l, /\\+$/) && RLENGTH % 2 == 1) { sub(/\\$/, "", cur); cont = 1; continue }
+        cont = 0
+        out[++m] = cur; own[m] = 0
+        # The heredocs this line starts: <<WORD, <<-WORD, <<"WORD", <<\WORD,
+        # or WORD in single quotes, with the << outside quotes and comments.
+        first = nd + 1; mk = mask(cur); pos = 1
+        while ((p = index(substr(mk, pos), "<<")) > 0) {
+            p += pos - 1; pos = p + 2
+            seen = cmds substr(cur, 1, p - 1)
+            rest = substr(cur, p + 2)
+            if (substr(rest, 1, 1) == "<") { pos++; continue }
+            # In (( )), $(( )) or $[ ], << is a shift.
+            if (substr(mk, 1, p - 1) ~ /\(\(|\$\[/) continue
+            strip = 0
+            if (substr(rest, 1, 1) == "-") { strip = 1; rest = substr(rest, 2) }
+            sub(/^[ \t]*/, "", rest)
+            # The end marker is the whole word, and only WORD, \WORD, or WORD
+            # in quotes is taken: with any other word (EOF.x, E"O"F) the lines
+            # are checked as commands.
+            if (!match(rest, /^[^ \t;&|<>()]+/)) continue
+            wd = substr(rest, 1, RLENGTH)
+            quoted = (wd !~ /^[A-Za-z_][A-Za-z0-9_]*$/)
+            if (quoted && wd !~ /^(\\[A-Za-z_][A-Za-z0-9_]*|"[A-Za-z_][A-Za-z0-9_]*"|\047[A-Za-z_][A-Za-z0-9_]*\047)$/) continue
+            gsub(/["\047\\]/, "", wd)
+            nd++
+            h_delim[nd] = wd; h_strip[nd] = strip
+            h_quoted[nd] = quoted; h_feed[nd] = feeds(seen)
+        }
+        cmds = cmds cur ";"
+        if (nd >= first) { in_body = 1; hd = first; last = nd }
+    }
+
+    # Which heredocs are only text, and leave those out.
+    code = runs(cmds)
+    k2 = 0
+    for (k = 1; k <= m; k++) {
+        d = own[k]
+        if (d && h_done[d] && !code && h_feed[d] ~ /^(cat|tee|git|gh|jq|wc|sort|head|tail)$/ \
+            && (h_quoted[d] || !h_subst[d])) continue
+        kept[++k2] = out[k]
+        all = all kept[k2] ";"
+    }
+    m = k2
+    risky = runs(all) || subst
+
+    # By character: blank the quoted text that is only data.
+    state = 0; blank = 0; w = ""; prev = ""; at_cmd = 1; cmd_word = ""
+    for (i = 1; i <= m; i++) {
+        l = kept[i]; r = ""; len = length(l)
+        for (j = 1; j <= len; j++) {
+            c = substr(l, j, 1)
+            if (state == 1) {
+                if (c == sq) { state = 0; r = r c } else r = r (blank ? " " : c)
+                continue
+            }
+            if (state == 2) {
+                if (c == "\\" && j < len) { r = r (blank ? "  " : c substr(l, j + 1, 1)); j++; continue }
+                if (c == "`" || (c == "$" && substr(l, j + 1, 1) == "(")) blank = 0
+                if (c == dq) { state = 0; r = r c } else r = r (blank ? " " : c)
+                continue
+            }
+            if (c == "\\" && j < len) { w = w c substr(l, j + 1, 1); r = r c substr(l, j + 1, 1); j++; continue }
+            if (c == sq || c == dq) { blank = is_data(); state = (c == sq) ? 1 : 2; r = r c; continue }
+            if (c == " " || c == "\t") { end_word(); r = r c; continue }
+            if (index(";&|()`", c)) { end_word(); at_cmd = 1; cmd_word = ""; r = r c; continue }
+            w = w c; r = r c
+        }
+        if (state == 0) { end_word(); at_cmd = 1; cmd_word = ""; print r }
+        else if (blank) printf "%s ", r
+        else print r
+    }
+}')
+[ -n "$clean" ] || { echo "gnomad-guard could not read the command" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 # Split the command and check each part
 # ---------------------------------------------------------------------------
 # One part per line: $( and backticks become spaces, quotes and brackets are
-# dropped, and the command is cut at && || ; | &.
-segs=$(printf '%s\n' "$cmd" | tr '\t' ' ' | sed 's/\$(/ /g' | tr "\`\"'(){}" '       ' \
-    | awk '{ gsub(/&&|\|\||;|\||&/, "\n"); print }')
+# dropped, and the command is cut at && || ; | &. Each part starts with the
+# operator before it (; for the first part of a line) and a tab.
+segs=$(printf '%s\n' "$clean" | tr '\t' ' ' | sed 's/\$(/ /g' | tr "\`\"'(){}" '       ' \
+    | awk '{
+        op = ";"; rest = $0
+        while (match(rest, /&&|\|\||;|\||&/)) {
+            printf "%s\t%s\n", op, substr(rest, 1, RSTART - 1)
+            op = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+        }
+        printf "%s\t%s\n", op, rest
+    }')
 # A command that splits into nothing means a tool is missing: fail, so that
 # "onFailure": "block" stops the call instead of letting it through.
 [ -n "$segs" ] || { echo "gnomad-guard could not split the command" >&2; exit 1; }
 
-nl='
-'
+# Where each part runs: the session's directory, moved by each cd or pushd
+# that can be followed. After one that can't (cd "$DIR", popd, a cd inside
+# bash -c or after then or ||), it's unknown: empty. A cd after && may not
+# have run, so only the parts joined to it by && are known to run there. When
+# any cd is in a subshell, ( cd dir ) or $(cd dir), no cd can be followed,
+# since the parts are split without knowing which are inside it.
+here=${cwd:-$PWD}
+cd_maybe=""
+cd_last=""
+sub_cd=""
+case $clean in
+    *cd*)
+        printf '%s' "$clean" | grep -Eq '(\(|`)[[:space:]]*(cd|pushd|popd)([[:space:]]|$)' && sub_cd=1
+        ;;
+esac
+
 old_ifs=$IFS
 IFS=$nl
 set -f
 for seg in $segs; do
     IFS=$old_ifs
+    op=${seg%%"$tab"*}
+    seg=${seg#*"$tab"}
     s=" $seg "
+    if [ -n "$cd_maybe" ] && [ "$op" != "&&" ]; then
+        here=""
+        cd_maybe=""
+    fi
+    # A cd followed by & or | ran in a subshell, and one followed by || failed
+    # if the next part runs.
+    if [ -n "$cd_last" ]; then
+        case $op in "&" | "|" | "||") here="" ;; esac
+        cd_last=""
+    fi
 
     # -----------------------------------------------------------------------
     # Git: pushes and merges
@@ -113,15 +441,24 @@ for seg in $segs; do
     #   - --force-with-lease refuses if the remote has commits you haven't
     #     fetched, so it's the safe way to fix up your own branch: ask, and
     #     suggest --force-if-includes, which stops a background fetch from
-    #     letting the lease through. Any force-push to main is blocked.
+    #     letting the lease through. A force-push to main is blocked, and so
+    #     is one whose branch can't be worked out (HEAD, or no branch named,
+    #     in a repo named by a variable or after cd -).
     #   - Pushing to main, or deleting a remote branch: ask, saying so.
     if gitcmd 'push'; then
         asks_before=$asks
         # The refspecs after the remote name; none means the current branch.
+        # Option values (-o ci.skip, --repo url) and redirects (2>&1,
+        # > push.log) aren't refspecs.
         refs=$(printf '%s' "$s" | awk '{
             for (i = 1; i <= NF; i++) if ($i == "push") break
             n = 0
-            for (i++; i <= NF; i++) if ($i !~ /^-/ && ++n > 1) printf "%s%s", (n > 2 ? " " : ""), $i
+            for (i++; i <= NF; i++) {
+                if ($i ~ /^[0-9]*[<>]/) { if ($i ~ /^[0-9]*(>|>>|<|<>|>\|)$/) i++; continue }
+                if ($i ~ /^(-o|--push-option|--repo|--receive-pack|--exec)$/) { i++; continue }
+                if ($i ~ /^-/) continue
+                if (++n > 1) printf "%s%s", (n > 2 ? " " : ""), $i
+            }
         }')
         pushed=""
         if has '[[:space:]](--force|--mirror|-[[:alnum:]]*f[[:alnum:]]*)[[:space:]]|[[:space:]]\+[^[:space:]]+'; then
@@ -129,22 +466,64 @@ for seg in $segs; do
             pushed=1
         elif has '[[:space:]]--force-with-lease(=[^[:space:]]*)?[[:space:]]'; then
             pushed=1
-            # With no refspec, the branch is the current one in the repo
-            # being pushed (git -C dir, or the working directory).
-            if [ -z "$refs" ]; then
-                dir=$(printf '%s' "$s" | awk '{ for (i = 1; i < NF; i++) if ($i == "-C") { print $(i + 1); exit } }')
-                case $dir in "~"*) dir="$HOME${dir#\~}" ;; esac
-                refs=$(git ${dir:+-C "$dir"} symbolic-ref --short -q HEAD 2>/dev/null)
-            fi
-            if printf ' %s ' "$refs" | grep -Eq '[[:space:]:/](main|master)[[:space:]]'; then
-                add_block "force-push to main rewrites shared history. Ask the user to run it"
-            else
-                [ -n "$refs" ] || refs="a branch gnomad-guard could not identify"
-                why="force-pushes $refs with --force-with-lease, rewriting its history on the remote"
-                has '[[:space:]]--force-if-includes[[:space:]]' \
-                    || why="$why; add --force-if-includes so a background fetch can't let the lease through"
-                add_ask "$why"
-            fi
+            # With no refspec, or HEAD, the branch is the current one in the
+            # repo being pushed: git -C dir or --git-dir dir, from where this
+            # part runs.
+            case " $refs " in
+                "  " | *" HEAD "* | *" @ "*)
+                    # Each -C moves from the last, as in git. GIT_DIR
+                    # anywhere in the command names a repo that can't be
+                    # worked out.
+                    opts=$(printf '%s' "$s" | awk '{
+                        for (i = 1; i < NF; i++) {
+                            if ($i == "push") break
+                            if ($i == "-C") print "C:" $(i + 1)
+                            if ($i == "--git-dir") print "G:" $(i + 1)
+                            if ($i ~ /^--git-dir=/) print "G:" substr($i, 11)
+                        }
+                    }')
+                    dir=$here
+                    g_dir=""
+                    case $clean in *GIT_DIR*) dir="" ;; esac
+                    IFS=$nl
+                    for o in $opts; do
+                        case $o in
+                            C:*) [ -n "$dir" ] && dir=$(abs_dir "${o#C:}" "$dir") ;;
+                            G:*) g_dir=${o#G:} ;;
+                        esac
+                    done
+                    IFS=$old_ifs
+                    if [ -n "$g_dir" ] && [ -n "$dir" ]; then
+                        g_dir=$(abs_dir "$g_dir" "$dir") || dir=""
+                    fi
+                    branch=""
+                    if [ -n "$dir" ]; then
+                        branch=$(git -C "$dir" ${g_dir:+--git-dir "$g_dir"} symbolic-ref --short -q HEAD 2>/dev/null)
+                    fi
+                    if [ -z "$refs" ]; then
+                        refs=$branch
+                    else
+                        refs=$(printf '%s' "$refs" | awk -v b="$branch" '{
+                            for (i = 1; i <= NF; i++) if ($i == "HEAD" || $i == "@") $i = (b == "" ? "?" : b)
+                            print
+                        }')
+                    fi
+                    ;;
+            esac
+            case " $refs " in
+                "  " | *" ? "*)
+                    add_block "force-pushes a branch gnomad-guard could not identify (HEAD, or no branch named, in a repo set by a variable or after cd -). Name the branch: git push --force-with-lease --force-if-includes origin my-branch"
+                    ;;
+                *[[:space:]:/]main" "* | *[[:space:]:/]master" "*)
+                    add_block "force-push to main rewrites shared history. Ask the user to run it"
+                    ;;
+                *)
+                    why="force-pushes $refs with --force-with-lease, rewriting its history on the remote"
+                    has '[[:space:]]--force-if-includes[[:space:]]' \
+                        || why="$why; add --force-if-includes so a background fetch can't let the lease through"
+                    add_ask "$why"
+                    ;;
+            esac
         fi
         if has '[[:space:]:/](main|master)[[:space:]]'; then
             add_ask "pushes to main"
@@ -163,6 +542,25 @@ for seg in $segs; do
     if tok 'gh' && tok 'pr' && tok 'merge'; then
         add_ask "merges a pull request"
     fi
+
+    # A cd moves where the parts after it run.
+    set -- $seg
+    case $1 in
+        cd | pushd)
+            if [ -n "$sub_cd" ] || { [ "$op" != "&&" ] && [ "$op" != ";" ]; } \
+                || { [ "$1" = pushd ] && [ -z "$2" ]; }; then
+                here=""
+            else
+                here=$(abs_dir "${2:-$HOME}" "$here")
+                [ "$op" = "&&" ] && cd_maybe=1
+            fi
+            cd_last=1
+            ;;
+        popd) here="" ;;
+        *)
+            case $s in *" cd "* | *" pushd "* | *" popd "*) here="" ;; esac
+            ;;
+    esac
     IFS=$nl
 done
 set +f
@@ -183,7 +581,10 @@ if [ -n "$asks" ]; then
         jq -cn --arg r "$reason" \
             '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: $r}}'
     else
-        esc=$(printf '%s' "$reason" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        # A control character from the command (a carriage return, an
+        # escape) would make the JSON invalid, and an answer Claude Code can't
+        # read lets the call through, so they're dropped.
+        esc=$(printf '%s' "$reason" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')
         printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$esc"
     fi
 fi

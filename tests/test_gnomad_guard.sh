@@ -6,15 +6,25 @@
 #
 #   check EXPECT COMMAND [TEXT]   a Bash call; TEXT, if given, must appear in
 #                                 the reason
+#   check_in DIR EXPECT COMMAND [TEXT]
+#                                 the same, with the session working in DIR
 #   check_file EXPECT TOOL PATH   a Read, Edit or Write call on PATH
 
 guard=${1:-"$(dirname "$0")/../hooks/gnomad-guard.sh"}
 fails=0
 total=0
 
+# The hook's settings would change the outcomes, so the cases run without
+# them.
+unset GNOMAD_SKIP_GUARD
+
 # JSON in and out with the standard library, so the tests don't need jq.
 to_json() {
-    python3 -c 'import json, sys; print(json.dumps({"tool_name": sys.argv[1], "tool_input": {sys.argv[2]: sys.argv[3]}}))' "$1" "$2" "$3"
+    python3 -c 'import json, sys
+d = {"tool_name": sys.argv[1], "tool_input": {sys.argv[2]: sys.argv[3]}}
+if len(sys.argv) > 4:
+    d["cwd"] = sys.argv[4]
+print(json.dumps(d))' "$@"
 }
 decision() {
     python3 -c 'import json, sys; print(json.load(sys.stdin)["hookSpecificOutput"][sys.argv[1]])' "$1"
@@ -28,7 +38,7 @@ run() {
     label=$3
     want=$4
     total=$((total + 1))
-    out=$(printf '%s' "$json" | sh "$guard" 2>"${TMPDIR:-/tmp}/guard_err.$$")
+    out=$(printf '%s' "$json" | PATH=${hook_path:-$PATH} sh "$guard" 2>"${TMPDIR:-/tmp}/guard_err.$$")
     code=$?
     err=$(cat "${TMPDIR:-/tmp}/guard_err.$$")
     rm -f "${TMPDIR:-/tmp}/guard_err.$$"
@@ -53,6 +63,7 @@ run() {
     [ "$mark" = ok ] || [ -z "$want" ] || printf '                     (wanted the reason to contain: %s)\n' "$want"
 }
 check() { run "$1" "$(to_json Bash command "$2")" "$2" "$3"; }
+check_in() { run "$2" "$(to_json Bash command "$3" "$1")" "(in $1) $3" "$4"; }
 check_file() { run "$1" "$(to_json "$2" file_path "$3")" "$2 $3"; }
 
 echo "== pass: reads, test runs and ordinary commands"
@@ -62,6 +73,7 @@ check pass 'hailctl dataproc submit my-cluster script.py --overwrite --test'
 check pass 'git commit -m "push the fix to main"'
 check pass 'rm -rf gcs_inventory/tmp'
 check pass 'python -m pytest tests/'
+check pass 'hailctl dataproc start my-cluster --requester-pays-allow-buckets gnomad-public-requester-pays --max-idle 30m'
 check_file pass Read README.md
 
 echo "== git: every push asks; plain force-pushes and force-pushes to main block"
@@ -79,14 +91,182 @@ check block 'git push --force-with-lease origin main'
 check block 'git -C ~/gnomad_qc push --force-with-lease origin HEAD:main'
 check ask 'gh pr merge 12 --squash' 'merges a pull request'
 
+echo "== git: flags on a continuation line, other global options, option values and redirects"
+check block "$(printf 'git push \\\n  --force origin main')"
+check block "$(printf 'git push origin \\\n  main --force-with-lease')"
+check block 'git --git-dir /x/.git push --force origin my-branch'
+check block 'git --work-tree . push -f origin my-branch'
+check ask 'git push --force-with-lease --force-if-includes -o ci.skip origin my-branch' 'force-pushes my-branch with'
+check ask 'git push origin my-branch 2>&1' 'pushes my-branch to the remote'
+check ask 'git push origin my-branch > push.log' 'pushes my-branch to the remote'
+
 echo "== git: --force-with-lease with no branch named, so the current branch decides"
 repos=$(mktemp -d "${TMPDIR:-/tmp}/guard_repos.XXXXXX")
 git init -q "$repos/on_main" && git -C "$repos/on_main" symbolic-ref HEAD refs/heads/main
 git init -q "$repos/on_feature" && git -C "$repos/on_feature" symbolic-ref HEAD refs/heads/my-feature
 check block "git -C $repos/on_main push --force-with-lease"
 check ask "git -C $repos/on_feature push --force-with-lease --force-if-includes" 'force-pushes my-feature'
+check block "git -C $repos/on_main push --force-with-lease origin HEAD"
+check block "git -C $repos/on_main push --force-with-lease origin @"
+check ask "git -C $repos/on_feature push --force-with-lease --force-if-includes origin HEAD" 'force-pushes my-feature'
+check block "cd $repos/on_main && git push --force-with-lease --force-if-includes"
+check block "cd $repos/on_main && git push --force-with-lease origin 2>&1"
+check ask "cd $repos && cd on_feature && git push --force-with-lease --force-if-includes" 'force-pushes my-feature'
+check_in "$repos/on_main" block 'git push --force-with-lease'
+check_in "$repos/on_feature" ask 'git push --force-with-lease --force-if-includes' 'force-pushes my-feature'
+check_in "$repos" block 'git -C on_main push --force-with-lease'
+check block 'cd "$OUT" && git push --force-with-lease' 'could not identify'
+check block 'git -C "$REPO" push --force-with-lease origin HEAD' 'could not identify'
+check_in "$repos/on_feature" block "pushd $repos/on_main && git push --force-with-lease --force-if-includes"
+check_in "$repos/on_main" block 'popd && git push --force-with-lease --force-if-includes' 'could not identify'
+check_in "$repos/on_main" block "(cd $repos/on_feature) && git push --force-with-lease --force-if-includes" 'could not identify'
+check_in "$repos/on_feature" block "bash -c 'cd $repos/on_main && git push --force-with-lease --force-if-includes'"
+check_in "$repos/on_feature" block "if true; then cd $repos/on_main; fi; git push --force-with-lease --force-if-includes"
+check_in "$repos/on_main" block "false && cd $repos/on_feature; git push --force-with-lease --force-if-includes" 'could not identify'
+check_in "$repos/on_main" ask "git fetch && cd $repos/on_feature && git push --force-with-lease --force-if-includes" 'force-pushes my-feature'
+check_in "$repos/on_feature" block "GIT_DIR=$repos/on_main/.git git push --force-with-lease --force-if-includes" 'could not identify'
+check_in "$repos/on_feature" block "git -C $repos/on_main -C . push --force-with-lease --force-if-includes"
+check_in "$repos/on_main" block "cd $repos/on_feature & git push --force-with-lease --force-if-includes" 'could not identify'
+check_in "$repos/on_main" block "cd $repos/on_feature || git push --force-with-lease --force-if-includes" 'could not identify'
 rm -rf "$repos"
-check pass 'hailctl dataproc start my-cluster --requester-pays-allow-buckets gnomad-public-requester-pays --max-idle 30m'
+
+echo "== text that is only data: messages, echo and grep arguments, heredocs written to files"
+check pass 'git commit -m "Block git push --force in the hook"'
+check pass 'git commit -am "never git push -f to main"'
+check pass 'git tag -a v1 --message="git push --force origin main"'
+check pass 'gh pr create --title "Ask before gh pr merge" --body "Blocks git push --force origin main"'
+check pass "gh api repos/o/r/issues/1/comments -f body='git push --force origin main'"
+check pass 'grep -rn "git push -f" docs/'
+check pass 'grep -rn "git push -f" docs/ | head'
+check pass 'grep -rnE "git push (-f|--force)" docs/'
+check pass 'echo "then: git push --force origin main"'
+cmd=$(cat <<'CMD'
+git commit -m "$(cat <<'EOF'
+Block git push --force to main
+
+Also asks before gh pr merge, and "quotes" inside are fine.
+EOF
+)"
+CMD
+)
+check pass "$cmd"
+cmd=$(cat <<'CMD'
+cat > notes.md <<'EOF'
+Never git push --force origin main.
+EOF
+CMD
+)
+check pass "$cmd"
+cmd=$(cat <<'CMD'
+cat > notes.md <<EOF
+Never git push --force origin main from $HOME.
+EOF
+CMD
+)
+check pass "$cmd"
+cmd=$(cat <<'CMD'
+gh pr create --title "Fix sh quoting" --body-file - <<'EOF'
+Never git push --force origin main.
+EOF
+CMD
+)
+check pass "$cmd"
+cmd=$(cat <<'CMD'
+gh pr create --title "Block git push --force" --body "$(cat <<'EOF'
+Never git push --force origin main.
+EOF
+)"
+CMD
+)
+check pass "$cmd"
+cmd=$(cat <<'CMD'
+git commit -m "Subject
+
+Never cat <<EOF into bash"
+CMD
+)
+check pass "$cmd"
+check block 'git commit -m "wip" && git push --force origin main'
+check block "bash -c 'git push --force origin main'"
+check block "echo 'git push --force origin main' | sh"
+check block "echo 'git push --force origin main' | sudo bash"
+check block 'echo "git push --force origin main" | xargs -I{} sh -c {}'
+check block 'git commit -m "$(git push --force origin main)"'
+check block 'echo "$(git push --force origin main)"'
+check block '$(echo "git push --force origin main")'
+check block "message='git push --force origin main'; \$message"
+check block "printf -v c 'git push --force origin main'; \$c"
+check block "printf -v c 'git push --force origin main'; { \$c; }"
+check block "$(printf 'cat <<EOF.x\nEOF.x\ngit push --force origin main\nEOF')"
+check block "$(printf 'echo $((cat<<EOF))\ngit push --force origin main\nEOF')"
+check block "$(printf 'cat $[1<<EOF]\ngit push --force origin main\nEOF')"
+check block "$(printf 'cat > .git/hooks/pre-push <<%sEOF%s\ngit push --force origin main\nEOF' "'" "'")"
+check block "echo 'git push --force origin main' >> ~/.bashrc"
+for runner in "b''ash" '/bin/ba?h' 'b\ash' scripts/run.sh /tmp/run.sh; do
+    check block "$(printf 'cat > run.sh <<%sEOF%s\ngit push --force origin main\nEOF\n%s run.sh' "'" "'" "$runner")"
+done
+check block 'git commit -m "git push --force origin main" && git log -1 --format=%B | sh'
+check block "$(printf 'cat "<<EOF"\ngit push --force origin main\nEOF')"
+check block "$(printf 'cat notes.md # <<EOF\ngit push --force origin main\nEOF')"
+check block "$(printf 'git -c alias.p=%s!sh%s p <<%sEOF%s\ngit push --force origin main\nEOF' "'" "'" "'" "'")"
+cmd=$(cat <<'CMD'
+cat > run.sh <<'EOF'
+git push --force origin main
+EOF
+watch -n 60 "bash run.sh"
+CMD
+)
+check block "$cmd"
+for shell in bash /bin/bash 'source /dev/stdin' 'python3 -'; do
+    check block "$(printf '%s <<%sEOF%s\ngit push --force origin main\nEOF' "$shell" "'" "'")"
+done
+cmd=$(cat <<'CMD'
+cat <<'EOF' | sh
+git push --force origin main
+EOF
+CMD
+)
+check block "$cmd"
+cmd=$(cat <<'CMD'
+cat > run.sh <<'EOF'
+git push --force origin main
+EOF
+bash run.sh
+CMD
+)
+check block "$cmd"
+cmd=$(cat <<'CMD'
+cat > notes.md <<EOF
+$(git push --force origin main)
+EOF
+CMD
+)
+check block "$cmd"
+cmd=$(cat <<'CMD'
+$(cat <<'EOF'
+git push --force origin main
+EOF
+)
+CMD
+)
+check block "$cmd"
+check block "$(printf 'cat <<EOF\ngit push --force origin main')"
+
+echo "== settings"
+GNOMAD_SKIP_GUARD=1
+export GNOMAD_SKIP_GUARD
+check pass 'git push --force origin main'
+GNOMAD_SKIP_GUARD=0
+check block 'git push --force origin main'
+unset GNOMAD_SKIP_GUARD
+
+echo "== without jq, python3 reads the call and the ask is still valid JSON"
+hook_path=$(mktemp -d "${TMPDIR:-/tmp}/guard_nojq.XXXXXX")
+for t in sh sed awk grep tr git python3; do ln -s "$(command -v "$t")" "$hook_path/$t"; done
+check ask 'git push origin my-branch' 'pushes my-branch to the remote'
+check ask "$(printf 'git push origin my\033branch')" 'to the remote'
+rm -rf "$hook_path"
+hook_path=""
 
 echo "== bad input"
 total=$((total + 1))

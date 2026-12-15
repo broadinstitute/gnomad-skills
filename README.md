@@ -45,17 +45,21 @@ description, or by typing their name. User-invoked skills only run when typed.
 [`hooks/gnomad-guard.sh`](hooks/gnomad-guard.sh) is a PreToolUse hook that
 checks each command before it runs. It never runs anything itself: it blocks
 the call, asks you first with the reason in the permission prompt, or passes
-it on to the normal permission rules. It holds all the shared rules, so a
-repo's settings need only one entry to turn it on.
+it on to the normal permission rules. It holds all the shared rules in one
+script.
 
-- **Git:** blocks a plain force-push (`--force`, `-f`, `+branch`) and any
-  force-push to `main`. Asks before every other push, including
-  `--force-with-lease` on your own branch, and before `gh pr merge`.
+- **Git:** blocks a plain force-push (`--force`, `-f`, `+branch`), any
+  force-push to `main`, and a `--force-with-lease` push whose branch it can't
+  work out. Asks before every other push, including `--force-with-lease` on
+  your own branch, and before `gh pr merge`.
 
 It matches the command text, so it also catches spellings that permission
 rules miss, such as `git push origin main --force` or
-`bash -c 'gsutil rm ...'`. It's a seatbelt, not a sandbox: a script that
-deletes data by itself isn't seen.
+`bash -c 'git push --force'`. It leaves out text that is only data: commit
+and pull request messages, what `echo`, `printf` and `grep` are given, and
+heredocs written to a file, unless the command also runs a shell, a script
+or a `$( )`. It's a seatbelt, not a sandbox: a script that deletes data by
+itself isn't seen.
 
 Settings, as environment variables:
 
