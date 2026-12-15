@@ -11,6 +11,7 @@
 #   check_file EXPECT TOOL PATH   a Read, Edit or Write call on PATH
 
 guard=${1:-"$(dirname "$0")/../hooks/gnomad-guard.sh"}
+errf="${TMPDIR:-/tmp}/guard_err.$$"
 fails=0
 total=0
 
@@ -38,10 +39,10 @@ run() {
     label=$3
     want=$4
     total=$((total + 1))
-    out=$(printf '%s' "$json" | PATH=${hook_path:-$PATH} sh "$guard" 2>"${TMPDIR:-/tmp}/guard_err.$$")
+    out=$(printf '%s' "$json" | PATH=${hook_path:-$PATH} sh "$guard" 2>"$errf")
     code=$?
-    err=$(cat "${TMPDIR:-/tmp}/guard_err.$$")
-    rm -f "${TMPDIR:-/tmp}/guard_err.$$"
+    err=$(cat "$errf")
+    rm -f "$errf"
     if [ "$code" -eq 2 ]; then
         got=block; msg=$err
     elif [ "$code" -eq 0 ] && [ -n "$out" ]; then
@@ -131,20 +132,83 @@ check_in "$repos/on_main" block "cd $repos/on_feature || git push --force-with-l
 rm -rf "$repos"
 
 echo "== local work that rewind can't bring back"
-check pass 'rm notes.txt'
 check pass 'rm -rf build/ dist/ .pytest_cache'
+check pass 'rm /tmp/x.log'
+check pass 'rm -f "$TMPDIR/x.log" "${TMPDIR}/y.log" "$TMPDIR"/z.log'
+check pass 'rm build/x.o 2>/dev/null'
+check pass 'docker rm my-container'
+check pass 'git -C my-repo rm --cached notes.txt'
+check pass 'grep -rw rm docs/'
+check pass 'command -v rm'
 check pass 'git restore --staged README.md'
 check pass 'git clean -n'
 check pass 'git checkout -b new-branch'
+check ask 'git checkout -f -b new-branch' 'throws away uncommitted changes to files'
+check pass 'git branch -d merged-branch'
+check pass 'git worktree remove ../wt'
+check pass 'git stash push -m "drop old approach"'
+check pass 'git commit -m "document git reset --hard"'
+check ask 'rm notes.txt' 'deletes local files (notes.txt)'
 check ask 'rm -rf src/old_module' 'deletes local files (src/old_module)'
 check ask 'cd ~/gnomad_qc && rm -f *.ht'
-check ask "find . -name '*.log' -delete"
+check ask 'if [ -d src ]; then rm -rf src; fi' 'deletes local files (src)'
+check ask 'for d in a b; do rm -rf "$d"; done' 'deletes local files ($d)'
+check ask '/bin/rm -rf src' 'deletes local files (src)'
+check ask '\rm -rf src' 'deletes local files (src)'
+check ask 'command rm -rf src' 'deletes local files (src)'
+check ask 'FOO=1 rm -rf src' 'deletes local files (src)'
+check ask 'bash -lc "rm -rf src"' 'deletes local files (src)'
+check ask 'sudo -u me rm -rf src' 'deletes local files (src)'
+check ask 'xargs -n 1 rm -rf' 'deletes the files it is given'
+check ask 'ls | xargs -I{} rm -rf {}' 'deletes the files it is given'
+check ask 'rm -rf build/..' 'deletes local files (build/..)'
+check ask 'rm -rf tmp/../src' 'deletes local files (tmp/../src)'
+check ask "$(printf 'rm \\\n  -rf src')" 'deletes local files (src)'
+check ask 'rm -- -old-name' 'deletes local files (-old-name)'
+check ask "find . -name '*.log' -delete" 'deletes the local files find matches'
+check ask 'find . -name "*.ht" -exec /bin/rm -rf {} +' 'deletes the local files find matches'
+check ask "find . -name '*.tmp' -exec sh -c 'rm -rf src' \\;" 'deletes local files (src)'
+check ask 'sudo -u git rm -rf src' 'deletes local files (src)'
+check ask 'sudo -n rm -rf src' 'deletes local files (src)'
+check ask 'sudo --user git rm -rf src' 'deletes local files (src)'
+check ask 'git submodule foreach rm -rf src' 'deletes local files (src)'
+check ask 'conda run rm -rf src' 'deletes local files (src)'
+check ask 'git rm -f notes.txt' 'deletes local files (notes.txt)'
+check ask 'TMPDIR=~ && rm -rf "$TMPDIR/src"' 'deletes local files ($TMPDIR/src)'
+check ask 'export TMPDIR=$HOME; rm -rf "$TMPDIR/src"' 'deletes local files ($TMPDIR/src)'
+check ask 'eval "TMP""DIR=$HOME"; rm -rf "$TMPDIR/src"' 'deletes local files ($TMPDIR/src)'
+check ask 'rm -rf "${SRC:-/tmp}"' 'deletes local files'
+check ask 'rm -rf "$SRC/build"' 'deletes local files ($SRC/build)'
+check ask 'git rm notes.txt -f' 'deletes local files (notes.txt)'
+check pass 'docker container rm my-container'
+check pass 'grep -e rm notes.txt'
+check ask 'rm -rf "$TMPDIR/"*' 'deletes local files ($TMPDIR/*)'
+check ask 'rm -rf "$TMPDIR"' 'deletes local files ($TMPDIR)'
+check ask 'rm -rf "${TMPDIR:-}/x"' 'deletes local files'
+check ask 'rm -rf "$TMPDIRX/x"' 'deletes local files ($TMPDIRX/x)'
+tmpdir_was=$TMPDIR
+TMPDIR=""
+export TMPDIR
+check ask 'rm -f "$TMPDIR/x.log"' 'deletes local files ($TMPDIR/x.log)'
+TMPDIR=$tmpdir_was
+check ask "find . -name '*.log' -ok rm {} \\;" 'deletes the local files find matches'
 check ask 'git reset --hard HEAD~1'
 check ask 'git clean -fdx'
 check ask 'git checkout -- gnomad/utils/constraint.py'
+check ask 'git checkout "*.py"' 'throws away uncommitted changes to files'
+work=$(mktemp -d "${TMPDIR:-/tmp}/guard_work.XXXXXX")
+: > "$work/README.md"
+check_in "$work" ask 'git checkout README.md' 'throws away uncommitted changes to files'
+check_in "$work" pass 'git checkout my-branch'
+rm -rf "$work"
 check ask 'git restore .'
 check ask 'git stash drop'
 check ask 'git branch -D old-branch'
+check ask 'git branch -d -f old-branch' 'force-deletes a local branch'
+check ask 'git branch --force --delete old-branch' 'force-deletes a local branch'
+check ask 'git worktree remove --force ../wt' 'deletes a worktree'
+check ask 'rm -rf src && git reset --hard' 'deletes local files (src); throws away'
+check ask 'git reset --hard' 'only if Claude edited it with its own tools'
 
 echo "== text that is only data: messages, echo and grep arguments, heredocs written to files"
 check pass 'git commit -m "Block git push --force in the hook"'

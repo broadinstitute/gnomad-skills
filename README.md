@@ -52,10 +52,12 @@ script.
   force-push to `main`, and a `--force-with-lease` push whose branch it can't
   work out. Asks before every other push, including `--force-with-lease` on
   your own branch, and before `gh pr merge`.
-- **Local work:** asks before deletes that Claude's rewind can't bring back:
-  `rm -r` or a wildcard `rm` outside scratch folders, `find -delete`,
-  `git reset --hard`, `git clean -f`, `git checkout --`, `git restore`,
-  `git stash drop` and `git branch -D`.
+- **Local work:** asks before deletes that Claude Code's rewind may not bring
+  back (it restores only files Claude edited with its own tools): any `rm`
+  outside scratch folders (`tmp`, `build`, `dist`, caches, `$TMPDIR`),
+  `find -delete` or `-exec rm`, `git reset --hard`, `git clean -f`, a
+  `git checkout` or `git restore` of files, `git worktree remove --force`,
+  `git stash drop` and a forced `git branch` delete.
 
 It matches the command text, so it also catches spellings that permission
 rules miss, such as `git push origin main --force` or
