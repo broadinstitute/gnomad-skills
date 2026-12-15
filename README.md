@@ -120,7 +120,7 @@ repo's `.claude/settings.json`:
           {
             "type": "command",
             "command": "sh \"$HOME\"/.claude/hooks/gnomad-guard.sh",
-            "timeout": 10,
+            "timeout": 30,
             "onFailure": "block"
           }
         ]
@@ -141,6 +141,10 @@ repo's `.claude/settings.json`:
   exists before the first command.
 - `onFailure: block` (Claude Code 2.1.295 or later) blocks a call when the
   hook is missing or fails, instead of letting it through unchecked.
+- A timeout counts as a failure too, so it blocks. Most commands take a
+  fraction of a second, but a long one takes longer: a 40-line script run
+  through `bash` starts about 200 `grep` and `awk` processes, a few seconds
+  on a laptop. `timeout: 30` leaves room for that.
 - To try it for one session without changing a repo, save the entry to a file
   and run `claude --settings <file>`.
 
