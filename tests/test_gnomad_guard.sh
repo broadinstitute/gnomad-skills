@@ -17,7 +17,7 @@ total=0
 
 # The hook's settings would change the outcomes, so the cases run without
 # them.
-unset GNOMAD_SKIP_GUARD
+unset GNOMAD_SKIP_GUARD GNOMAD_GUARD_RP_BUCKETS
 
 # JSON in and out with the standard library, so the tests don't need jq.
 to_json() {
@@ -212,26 +212,73 @@ check ask 'git reset --hard' 'only if Claude edited it with its own tools'
 
 echo "== GCS: deletes"
 check ask 'gsutil rm -r gs://gnomad/release/x' 'deletes gnomAD release data'
-check ask 'gsutil -m rm -r gs://gnomad-tmp-4day/my-dir/old/'
-check ask 'gsutil -q rm gs://some-bucket/x'
-check ask "bash -c 'gsutil rm gs://some-bucket/x'"
+check ask 'gsutil -m rm -r gs://my-bucket/my-dir/old/'
+check ask 'gsutil -q rm gs://my-bucket/x'
+check ask "bash -c 'gsutil rm gs://my-bucket/x'"
+check ask 'gsutil rm -r "$OUT_DIR"' 'this command deletes GCS data.'
 check ask 'gcloud storage rm --recursive gs://my-bucket/tmp/'
 check ask 'gsutil -m rsync -d -r out/ gs://my-bucket/out/' 'syncs with delete'
-check ask 'hadoop fs -rm -r gs://gnomad-tmp/x'
+check ask 'hadoop fs -rm -r gs://my-bucket/x'
 check ask 'rm -rf ~/gcs/my-bucket/tmp' 'mounted bucket'
 check ask "python -c \"from hailtop import fs; fs.rmtree('gs://my-bucket/tmp')\"" 'from Python'
+check ask "python -c \"from hailtop import fs; fs.remove('gs://my-bucket/x.txt')\"" 'from Python'
+check ask "python -c \"from google.cloud import storage; storage.Client().bucket('my-bucket').blob('x').delete()\"" 'from Python'
+check pass "python -c \"xs = ['gs://my-bucket/a']; xs.remove(1)\""
+check ask "python -c \"path = 'gs://my-bucket/x.txt'; hfs.remove(path)\"" 'from Python'
+check ask "python -c \"p = 'gs://my-bucket/x.txt'; client.remove(p)\"" 'from Python'
+check ask "python -c \"from hailtop.fs import remove; remove('gs://my-bucket/x.txt')\"" 'from Python'
+check ask "python -c \"hadoop_rm('gs://my-bucket/x')\"" 'from Python'
+cmd=$(cat <<'CMD'
+cat > clean_up.py <<'EOF'
+from hailtop import fs
+fs.rmtree('gs://my-bucket/out')
+EOF
+hailctl dataproc submit my-cluster clean_up.py
+CMD
+)
+check ask "$cmd" 'deletes GCS data from Python'
 
 echo "== GCS: release paths and overwrites"
 check ask 'gsutil cp local.json gs://gnomad/release/4.1/json/' 'writes to a gnomAD release path'
 check ask "python -c \"ht.write('gs://gnomad/release/4.1/ht/x.ht', overwrite=True)\""
+check ask "python -c \"ht.export('gs://gnomad/release/4.1/tsv/x.tsv.bgz')\"" 'writes to a gnomAD release path from Python'
+check ask 'gsutil cp x gs://gnomad/release/4.1/json/ 2>&1' 'writes to a gnomAD release path'
+check ask 'gsutil -m cp -r out/ gs://gnomad/release/4.1/json/ > cp.log' 'writes to a gnomAD release path'
+check ask 'gsutil iam ch allUsers:objectViewer gs://gnomad/release/4.1/' 'writes to a gnomAD release path'
+check pass 'gsutil iam get gs://gnomad/release/4.1/'
+check pass "python -c \"import hail as hl; hl.read_table('gs://gnomad/release/4.1/ht/x.ht').write('gs://my-bucket/tmp/x.ht')\""
+check pass "python -c \"open('out.txt', 'w').write(open('gs_paths.txt').read()); print('gs://gnomad/release/4.1/')\""
 check ask 'hailctl dataproc submit my-cluster gnomad_qc/v4/create_release/create_release_sites_ht.py --overwrite' 'no --test'
+check ask 'python3 scripts/make_table.py --overwrite' 'no --test'
+check ask 'python3.11 -m gnomad_qc.v4.make_table --overwrite' 'no --test'
+check ask 'uv run -m gnomad_qc.v4.make_table --overwrite' 'no --test'
+check ask 'spark-submit make_table --overwrite' 'no --test'
+check ask "python -c \"ht = hl.read_table('gs://gnomad/release/4.1/ht/x.ht'); ht.write(**kwargs)\"" 'writes to a gnomAD release path from Python'
+cmd=$(cat <<'CMD'
+cat > clean_up.py <<'EOF'
+from hailtop import fs
+fs.rmtree('gs://my-bucket/out')
+EOF
+uv run clean_up.py
+CMD
+)
+check ask "$cmd" 'deletes GCS data from Python'
+check ask "python -c \"out = 'gs://gnomad/release/4.1/ht/x.ht'; ht.write(out, True)\"" 'writes to a gnomAD release path from Python'
+check pass 'kubectl label pods my-pod env=dev --overwrite'
 
 echo "== GCS: requester-pays and billing projects"
 check ask 'gsutil cp gs://gnomad-public-requester-pays/release/4.1/ht/exomes/x /tmp/' 'gcp-public-data--gnomad'
 check ask 'gsutil -u my-project cp gs://gnomad-public-requester-pays/release/4.1/ht/exomes/x /tmp/' 'requester-pays bucket'
 check block 'gsutil -u my-project ls gs://gnomad/release/4.1/'
 check block 'gcloud storage cp --billing-project=my-project gs://gcp-public-data--gnomad/release/4.1/vcf/x.vcf.bgz .'
-check block 'hailctl dataproc start my-cluster --requester-pays-allow-all --max-idle 30m'
+check block 'gsutil -u my-project ls gs://other-lab-bucket/' 'GNOMAD_GUARD_RP_BUCKETS'
+check pass 'gcloud compute instances list --billing-project my-project'
+check pass 'gcloud dataproc clusters list --billing-project=my-project'
+check ask 'hailctl dataproc start my-cluster --requester-pays-allow-all --max-idle 30m' 'any requester-pays bucket'
+check ask 'hailctl config set gcs_requester_pays/project my-project' 'gcs_requester_pays/buckets'
+check ask "hailctl config set 'gcs_requester_pays/project' my-project" 'gcs_requester_pays/buckets'
+check ask "hailctl dataproc start my-cluster '--requester-pays-allow-all' --max-idle 30m" 'any requester-pays bucket'
+check pass 'git commit -m "Ask before --requester-pays-allow-all in the guard"'
 check block "python -c \"import hail as hl; hl.init(gcs_requester_pays_configuration='my-project')\""
 check block 'gcloud dataproc clusters create my-cluster --max-idle 30m --properties core:fs.gs.requester.pays.mode=ENABLED'
 check pass "python -c \"import hail as hl; hl.init(gcs_requester_pays_configuration=('my-project', ['gnomad-public-requester-pays']))\""

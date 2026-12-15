@@ -109,9 +109,13 @@ gitcmd() {
 # Set by a local delete, so the reason adds once what rewind can bring back.
 lost_note=""
 
-# The first gs:// path in a string, to name it in the reason.
+# The first gs:// path in a string, to name it in the reason: " (gs://...)",
+# or nothing when there's none (a variable, or a path from a pipe).
 gs_path() {
-    printf '%s' "$1" | grep -Eo "gs://[^[:space:]\"'(),]+" | head -n 1
+    case $1 in *gs://*) ;; *) return 0 ;; esac
+    printf '%s' "$1" | awk '{
+        if (match($0, /gs:\/\/[^ \t"\047(),]+/)) { printf " (%s)", substr($0, RSTART, RLENGTH); exit }
+    }'
 }
 
 # Where gnomAD releases live, in all three buckets.
@@ -122,8 +126,9 @@ release='gs://(gnomad|gnomad-public-requester-pays|gcp-public-data--gnomad)/rele
 # we would not otherwise pay for.
 rp_names="gnomad-public-requester-pays${GNOMAD_GUARD_RP_BUCKETS:+|$GNOMAD_GUARD_RP_BUCKETS}"
 rp_bucket="gs://($rp_names)"
-bill_other="passes a billing project for a bucket that isn't requester-pays, which bills our project for requests we would not otherwise pay for. Drop -u / --billing-project"
+bill_other="passes a billing project for a bucket gnomad-guard doesn't know is requester-pays, which bills our project for requests we would not otherwise pay for. If the bucket is requester-pays, add it to GNOMAD_GUARD_RP_BUCKETS; otherwise drop -u / --billing-project"
 bill_all="bills a project for every bucket, not just requester-pays ones, so ordinary reads and writes start costing us. Name the requester-pays buckets instead"
+read_rp="reads the requester-pays bucket, which bills your project; read gs://gcp-public-data--gnomad instead"
 
 # gsutil's own -u (its billing project) comes before the subcommand. A later
 # -u, as in `gsutil acl ch -u user:R`, belongs to the subcommand.
@@ -218,10 +223,11 @@ function lit(c) { return index(";&|(){}<>`", c) ? "_" : c }
 # Whether s runs code: names a shell, an interpreter, source, eval or xargs
 # (even as b''ash or b\ash); runs a path (./script, /tmp/x.sh), . file, a
 # $variable, a globbed name (/bin/ba?h) or watch, timeout, su, script, flock,
-# parallel, make or crontab as a command; gives git a -c setting that runs
-# something (an alias, a pager, an editor...); names a file that git or a
-# shell runs later (.git/hooks, .git/config, .gitconfig, .bashrc...); or
-# pipes into anything but a text tool.
+# parallel, make, crontab, spark-submit, hailctl or gcloud submit, or uv,
+# poetry, pipenv, pdm, hatch or conda run as a command; gives git a -c
+# setting that runs something (an alias, a pager, an editor...);
+# names a file that git or a shell runs later (.git/hooks, .git/config,
+# .gitconfig, .bashrc...); or pipes into anything but a text tool.
 function runs(s,   t, pc, np, j, w, nw, k, x, rest, p) {
     s = skel(s)
     t = s; gsub(/["\047\\]/, "", t)
@@ -237,6 +243,9 @@ function runs(s,   t, pc, np, j, w, nw, k, x, rest, p) {
             if (x ~ /^\$|^\.$|[\/*?]/ || (x ~ /\[/ && x !~ /^\[\[?$/)) return 1
             sub(/^.*\//, "", x)
             if (x ~ /^(watch|timeout|su|script|flock|parallel|make|crontab)$/) return 1
+            if (x ~ /^(hailctl|gcloud)$/ && pc[j] ~ /[ \t]submit([ \t]|$)/) return 1
+            if (x ~ /^(uv|poetry|pipenv|pdm|hatch|conda|mamba|micromamba)$/ && pc[j] ~ /[ \t]run([ \t]|$)/) return 1
+            if (x ~ /^(spark-submit|pyspark)$/) return 1
             break
         }
     }
@@ -413,33 +422,58 @@ END {
 # ---------------------------------------------------------------------------
 # Checks on the whole command
 # ---------------------------------------------------------------------------
-# A few rules look at the command as typed, before it's split, because they
-# need the quotes and parentheses: Python one-liners and file names.
-raw=$(printf '%s' "$cmd" | tr '\n\t' '  ')
+# A few rules look at the whole command, before it's split, because they need
+# the quotes and parentheses: Python one-liners and settings. Text that is
+# only data is already left out, so a commit message about them passes.
+raw=$(printf '%s' "$clean" | tr '\n\t' '  ')
 
-# GCS from Python: deleting (hl.hadoop_rm, fs.rmtree, blob.delete) or writing
-# to a release path (ht.write, checkpoint, export_vcf), and reading the
-# requester-pays bucket.
-if printf '%s' "$raw" | grep -Eq 'gs://' \
-    && printf '%s' "$raw" | grep -Eq 'rmtree\(|\.rm\(|hadoop_rm|delete_blob|\.remove\('; then
-    add_ask "deletes GCS data from Python ($(gs_path "$raw"))"
-fi
-if printf '%s' "$raw" | grep -Eq "$release" \
-    && printf '%s' "$raw" | grep -Eq 'overwrite[[:space:]]*=[[:space:]]*True|\.write\(|\.checkpoint\(|export_vcf\(|write_expression\('; then
-    add_ask "writes to a gnomAD release path from Python ($(gs_path "$raw"))"
-fi
-if printf '%s' "$raw" | grep -Eq "$rp_bucket" \
-    && printf '%s' "$raw" | grep -Eq 'read_table\(|read_matrix_table\(|read_vds\(|import_vcf\('; then
-    add_ask "reads the requester-pays bucket, which bills your project; read gs://gcp-public-data--gnomad instead"
-fi
+# GCS from Python: deleting (hailtop.fs rmtree or remove, an fs.rm, a blob's
+# delete, a remove of a gs:// path or a variable, or a hadoop_rm, which Hail
+# doesn't have but a script may define), writing to a release path (a write,
+# checkpoint or export whose path is a release path, or isn't a literal gs://
+# path after a release path is named), and reading the requester-pays bucket.
+case $raw in
+    *gs://* | *lob*)
+        if printf '%s' "$raw" | grep -Eq 'delete_blob|[Bb]lob[^;]*\.delete\(' \
+            || { case $raw in *gs://*) true ;; *) false ;; esac \
+                && printf '%s' "$raw" | grep -Eq "rmtree\(|\.rm\(|hadoop_rm\(|fs\.remove\(|remove\([[:space:]]*(['\"]gs://|[A-Za-z_])"; }; then
+            add_ask "deletes GCS data from Python$(gs_path "$raw")"
+        fi
+        ;;
+esac
+case $raw in
+    *gs://*)
+        writes='(\.write|\.checkpoint|\.export[_a-z]*|export_[a-z]+|write_expression|write_matrix_tables)\('
+        if printf '%s' "$raw" | grep -Eq "$writes[^)]*$release|$release.*$writes[[:space:]]*([^'\"[:space:]]|['\"]([^g]|g[^s]))"; then
+            add_ask "writes to a gnomAD release path from Python$(gs_path "$raw")"
+        fi
+        if printf '%s' "$raw" | grep -Eq "$rp_bucket" \
+            && printf '%s' "$raw" | grep -Eq 'read_table\(|read_matrix_table\(|read_vds\(|import_vcf\('; then
+            add_ask "$read_rp"
+        fi
+        ;;
+esac
 
 # Settings that bill a project for every bucket: Hail's
 # gcs_requester_pays_configuration given a project alone (a tuple with a bucket
-# list is fine), the GCS connector's ENABLED mode (AUTO and CUSTOM are fine),
-# and hailctl's --requester-pays-allow-all.
-if printf '%s' "$raw" | grep -Eq "gcs_requester_pays_configuration[[:space:]]*=[[:space:]]*['\"]|fs\.gs\.requester\.pays\.mode=ENABLED|--requester-pays-allow-all"; then
-    add_block "$bill_all"
-fi
+# list is fine), and the GCS connector's ENABLED mode (AUTO and CUSTOM are
+# fine). Ask before hailctl's --requester-pays-allow-all, which sets AUTO, so
+# jobs can read any requester-pays bucket and bill it to your project, and
+# before hailctl config set gcs_requester_pays/project, which bills every
+# bucket unless gcs_requester_pays/buckets names the requester-pays ones.
+case $raw in
+    *requester*)
+        if printf '%s' "$raw" | grep -Eq "gcs_requester_pays_configuration[[:space:]]*=[[:space:]]*['\"]|fs\.gs\.requester\.pays\.mode=ENABLED"; then
+            add_block "$bill_all"
+        fi
+        if printf '%s' "$raw" | grep -Eq "[[:space:]]['\"]?--requester-pays-allow-all(['\"[:space:]=]|\$)"; then
+            add_ask "lets the cluster read any requester-pays bucket, billed to your project; name the buckets with --requester-pays-allow-buckets instead"
+        fi
+        if printf '%s' "$raw" | grep -Eq "hailctl[[:space:]]+config[[:space:]]+set[[:space:]]+['\"]?gcs_requester_pays/project"; then
+            add_ask "sets Hail's requester-pays project, which bills it for every bucket unless gcs_requester_pays/buckets names the requester-pays ones"
+        fi
+        ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Split the command and check each part
@@ -499,9 +533,15 @@ for seg in $segs; do
         case $op in "&" | "|" | "||") here="" ;; esac
         cd_last=""
     fi
-    p=$(gs_path "$s")
+    # The gs:// path to name in a reason, and what kind of data it holds.
+    p=""
     what="GCS data"
-    has "$release" && what="gnomAD release data"
+    case $s in
+        *gs://*)
+            p=$(gs_path "$s")
+            has "$release" && what="gnomAD release data"
+            ;;
+    esac
 
     # -----------------------------------------------------------------------
     # Git: pushes and merges
@@ -772,11 +812,11 @@ for seg in $segs; do
     # and rm -r on a bucket mounted with gcsfuse.
     if { tok 'gsutil' && tok 'rm|rb'; } || { tok 'gcloud' && tok 'storage' && tok 'rm|delete'; } \
         || { tok 'hadoop|hdfs' && tok '-rm|-rmr|-rmdir'; }; then
-        add_ask "deletes $what ($p)"
+        add_ask "deletes $what$p"
     fi
     if { tok 'gsutil' && tok 'rsync' && has '[[:space:]]-[[:alnum:]]*d[[:alnum:]]*[[:space:]]'; } \
         || { tok 'gcloud' && tok 'storage' && tok 'rsync' && has '--delete-unmatched-destination-objects'; }; then
-        add_ask "syncs with delete, removing $what missing from the source ($p)"
+        add_ask "syncs with delete, removing $what missing from the source$p"
     fi
     if tok 'rm' && has '[[:space:]](-[[:alnum:]]*[rR][[:alnum:]]*|--recursive)[[:space:]]' \
         && has '[[:space:]]([^[:space:]]*/)?(gcs|gcsfuse|gcs-fuse)(/[^[:space:]]*)?[[:space:]]'; then
@@ -784,41 +824,66 @@ for seg in $segs; do
     fi
 
     # Writing to a gnomAD release path with gsutil or gcloud: a cp or rsync
-    # whose destination (the last word) is a release path, or mv, setmeta,
-    # rewrite, compose or acl on one. Reading from a release path passes.
-    if has "$release" && tok 'gsutil|gcloud'; then
-        last=$(printf '%s' "$s" | awk '{ print $NF }')
-        if tok 'mv|setmeta|rewrite|compose|acl|iam' \
-            || { tok 'cp|rsync' && printf '%s' "$last" | grep -Eq "$release"; }; then
-            add_ask "writes to a gnomAD release path ($p)"
-        fi
-    fi
+    # whose destination (the last word that isn't an option or a redirect)
+    # is a release path, or mv, setmeta, rewrite or compose on one, or acl or
+    # iam set or ch. Reading from a release path passes.
+    case $s in
+        *gs://*)
+            if tok 'gsutil|gcloud' && has "$release"; then
+                dest=$(printf '%s' "$s" | awk -v r="^$release" '{
+                    for (i = 1; i <= NF; i++) {
+                        if ($i ~ /^[0-9]*[<>]/) { if ($i ~ /^[0-9]*(>|>>|<|<>|>\|)$/) i++; continue }
+                        if ($i !~ /^-/) d = $i
+                    }
+                } END { if (d ~ r) print 1 }')
+                if tok 'mv|setmeta|rewrite|compose' || { tok 'acl|iam' && tok 'set|ch'; } \
+                    || { tok 'cp|rsync' && [ -n "$dest" ]; }; then
+                    add_ask "writes to a gnomAD release path$p"
+                fi
+            fi
+            ;;
+    esac
 
     # In our pipeline scripts, --overwrite without --test replaces production
-    # Tables; with --test it writes to a temp bucket.
-    if tok '--overwrite' && ! has '[[:space:]]--(test|use-test-dataset|test-[[:alnum:]-]+)([[:space:]=])'; then
+    # Tables; with --test it writes to a temp bucket. kubectl's, helm's and
+    # oc's --overwrite pass.
+    if tok '--overwrite' && ! tok 'kubectl|helm|oc' \
+        && ! has '[[:space:]]--(test|use-test-dataset|test-[[:alnum:]-]+)([[:space:]=])'; then
         add_ask "passes --overwrite with no --test, which can replace production Tables"
     fi
 
     # -----------------------------------------------------------------------
     # GCS: requester-pays and billing projects
     # -----------------------------------------------------------------------
-    # A billing project (gsutil -u, --billing-project) is only for
-    # requester-pays buckets. With one named, it's how you read it: ask, and
-    # point to the free mirror. With none named, it only costs us: block.
-    # Copying from the requester-pays bucket without one asks too.
-    if gsutil_billing || has '[[:space:]]--billing-project([[:space:]=])'; then
+    # A billing project (gsutil -u, or --billing-project on gsutil, gcloud
+    # storage or a command naming a gs:// path) is only for requester-pays
+    # buckets. With one named, it's how you read it: ask, and point to the
+    # free mirror. With none named, it only costs us: block. Copying from
+    # the requester-pays bucket without one asks too. --billing-project on
+    # other gcloud commands (compute, dataproc) passes.
+    billing=""
+    if tok 'gsutil' && gsutil_billing; then
+        billing=1
+    elif mentions '--billing-project' && has '[[:space:]]--billing-project([[:space:]=])'; then
+        case $s in
+            *gs://*) billing=1 ;;
+            *) { tok 'gsutil' || { tok 'gcloud' && tok 'storage'; }; } && billing=1 ;;
+        esac
+    fi
+    if [ -n "$billing" ]; then
         if has "$rp_bucket"; then
-            add_ask "reads the requester-pays bucket, which bills your project; read gs://gcp-public-data--gnomad instead"
+            add_ask "$read_rp"
         else
             add_block "$bill_other"
         fi
-    elif has "$rp_bucket" && tok 'cp|rsync|cat|du'; then
-        add_ask "reads the requester-pays bucket, which bills your project; read gs://gcp-public-data--gnomad instead"
+    else
+        case $s in
+            *gs://*) has "$rp_bucket" && tok 'cp|rsync|cat|du' && add_ask "$read_rp" ;;
+        esac
     fi
     # hailctl --requester-pays-allow-buckets names the buckets to bill for:
     # fine for requester-pays buckets, ask for any other.
-    if has '[[:space:]]--requester-pays-allow-buckets([[:space:]=])'; then
+    if mentions '--requester-pays-allow-buckets' && has '[[:space:]]--requester-pays-allow-buckets([[:space:]=])'; then
         other=$(printf '%s' "$s" | awk -v rp="^($rp_names)$" '{
             for (i = 1; i <= NF; i++) {
                 v = ""
