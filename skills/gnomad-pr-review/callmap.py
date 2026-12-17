@@ -35,7 +35,14 @@ that no file name can add lines to the output and every name printed can be
 typed back into a command.
 
 A file that cannot be read or parsed is skipped with a note on stderr, and the
-map is built from the rest. A FILE that does not exist is an error.
+map is built from the rest. A file whose code is nested too deeply to walk is
+scanned as far as it goes, also with a note, so calls later in it can be
+missing. A FILE that does not exist is an error.
+
+One case ends the run with no map: a file with an expression nested so deeply
+(hundreds of thousands of levels) that the interpreter itself dies in the
+parser, which nothing here can catch. The exit status shows it; an empty
+output with a non-zero status is "no map", not "no calls".
 
 Output: one line per function or module-level name that is used from a
 different area, with every caller as ``path:line(enclosing_function)``. A

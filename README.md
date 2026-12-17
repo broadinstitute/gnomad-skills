@@ -25,8 +25,12 @@ description, or by typing their name. User-invoked skills only run when typed.
   `REVIEW.md` of draft PR comments. Read-only: never posts, never submits to
   Dataproc or Batch.
   `/gnomad-pr-review [PR] [model=...] [second-opinion=...] [second-opinion-scope=...] [findings=...]`.
-  `/gnomad-pr-review cleanup [PR]` removes the venv, worktrees and scratch
-  files a review left behind, after asking.
+  A review is kept under `~/.cache/gnomad-pr-review` (worktrees, scratch
+  files, and a venv of about 1 GB when the PR's code is run), with one ref
+  under `refs/gnomad-pr-review/` in the reviewed repo. Nothing empties that
+  directory by itself.
+  `/gnomad-pr-review cleanup [PR]` removes the directory and the ref, after
+  asking. A file a review wrote anywhere else is named, not deleted.
 
 ### Model-invoked
 

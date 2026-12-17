@@ -29,6 +29,11 @@ as `'\''`. A path is text that whoever added the file chose, and it can hold
 spaces, `$( )`, backticks or `;`. Never paste one unquoted or inside double
 quotes.
 
+Start every git command that takes those paths as `git --literal-pathspecs`,
+as the commands below do. Quotes keep the shell away from a name, but git
+itself reads `*`, `?` and `[` in it as a pattern, and a leading `:` as the
+start of a special form: `git add -- 'a*.py'` also stages `ab.py`.
+
 Take each path from a git command run with `-c core.quotePath=false`, as every
 command in this skill that lists paths is, and never from `--stat` output,
 which shortens a long path. By default git prints a name with a non-ASCII
@@ -49,7 +54,7 @@ If that list is empty (everything staged is a deletion), skip the rest of this s
 
 Then check whether any of those files also has unstaged changes:
 ```bash
-git -c core.quotePath=false diff --name-only -- '<staged file>' '<staged file>' ...
+git --literal-pathspecs -c core.quotePath=false diff --name-only -- '<staged file>' '<staged file>' ...
 ```
 A file listed here is only partly staged. The hooks reformat the whole file on disk, and re-staging it after they run (below) would also stage the changes the user deliberately left out. Tell the user which files are partly staged and ask how to proceed before running the hooks; do not re-stage those files without their OK.
 
@@ -64,9 +69,9 @@ pre-commit run --files '<staged file>' '<staged file>' ...
 
 Auto-fixing hooks (formatters and whitespace fixers) modify the working tree, which unstages those edits. Re-stage the same paths and re-run until the hooks pass cleanly:
 ```bash
-git add -- '<staged file>' '<staged file>' ...
+git --literal-pathspecs add -- '<staged file>' '<staged file>' ...
 ```
-Then confirm nothing is left unstaged in those files (`git -c core.quotePath=false diff --name-only -- '<staged file>' '<staged file>' ...` prints nothing); if it does, the re-add failed and the index still holds unformatted content.
+Then confirm nothing is left unstaged in those files (`git --literal-pathspecs -c core.quotePath=false diff --name-only -- '<staged file>' '<staged file>' ...` prints nothing); if it does, the re-add failed and the index still holds unformatted content.
 If a hook that can't fix files fails (a docstring or YAML check, for example), stop and surface the failure to the user rather than committing.
 
 ### 3. Review the diff

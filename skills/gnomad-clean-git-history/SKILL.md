@@ -65,7 +65,7 @@ Skip this step if the user asked for this skill by name, or if another gnomAD sk
    other steps, such as running hooks and confirming each commit: the plan is
    already approved, and a hook that reformats a file would make the check in
    step 4 fail.
-   - `git add -- '<file>' '<file>' ...`
+   - `git --literal-pathspecs add -- '<file>' '<file>' ...`
    - For a file the plan splits across commits: copy its final version to a
      temporary path outside the repo, write the intermediate version into the
      file (`git show '<commit>:<file>' > '<file>'`, or the hand-edited version),
