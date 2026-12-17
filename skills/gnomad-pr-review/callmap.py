@@ -7,7 +7,9 @@ Usage (run from the repo root of the PR being reviewed):
 
     python callmap.py FILE [FILE ...] [--split FILE:LINE[,LINE...]] [--callers GLOB ...]
 
-- FILE: source files under review. Each file is one area.
+- FILE: source files under review. Each file is one area. Write one whose
+  name starts with ``-`` as ``./-name.py``, here and in ``--split``, or it is
+  read as an option.
 - --split: break a large file into areas at the given line numbers, e.g.
   ``--split pkg/utils/constraint.py:825,1544`` gives areas [A] lines 1-824,
   [B] 825-1543, [C] 1544-end. Split at function boundaries. The file must be
@@ -25,7 +27,7 @@ example through a symlink, is skipped with a note on stderr: in a review those
 names come from the pull request. Only a ``--callers`` glob that itself points
 outside the current directory (``../other_repo/**/*.py``) may name files
 elsewhere; a match under the current directory that a symlink takes outside it
-is skipped like the others.
+is skipped like the others, however the glob spells the way there.
 
 A FILE or a caller whose path holds a control character, a line break or bytes
 that are not valid text is skipped the same way, wherever it was named, so
@@ -67,9 +69,25 @@ def _norm(path: str) -> str:
 _PLAIN_PATH = re.compile(r"[A-Za-z0-9._/-]+")
 
 
-def _lexical(path: str) -> str:
-    """Return a path relative to the current directory, with no link followed."""
-    return os.path.relpath(os.path.abspath(path))
+def _named_under_cwd(path: str) -> bool:
+    """
+    Report whether a path, as it is spelled, passes through the current directory.
+
+    That is so when one of its parent directories is the current directory or
+    lies under it, once that parent's own links are followed. The path's last
+    part is not followed, so a link under the current directory that leads out
+    of it still counts as named under it.
+    """
+    cwd = os.path.realpath(os.curdir)
+    parent = os.path.dirname(os.path.abspath(path))
+    while True:
+        real = os.path.realpath(parent)
+        if os.path.commonpath([cwd, real]) == cwd:
+            return True
+        up = os.path.dirname(parent)
+        if up == parent:
+            return False
+        parent = up
 
 
 def _quoted(path: str) -> str:
@@ -136,7 +154,10 @@ def _parse(path: str) -> Optional[ast.Module]:
     quote the file.
     """
     try:
-        with open(path) as fh:
+        # Read as bytes, so that Python's own rules for source files apply:
+        # UTF-8 unless a byte-order mark or a coding line says otherwise, and
+        # never the locale's encoding.
+        with open(path, "rb") as fh:
             return ast.parse(fh.read())
     except OSError as e:
         reason = e.strerror or "cannot be read"
@@ -145,7 +166,7 @@ def _parse(path: str) -> Optional[ast.Module]:
     except RecursionError:
         reason = "nested too deeply to parse"
     except (ValueError, MemoryError) as e:
-        # UnicodeDecodeError is a ValueError, as is a NUL byte in the source.
+        # A NUL byte in the source is a ValueError.
         reason = type(e).__name__
     print(f"# skipped {_quoted(path)}: {reason}", file=sys.stderr)
     return None
@@ -302,6 +323,9 @@ def main() -> None:
     for named in globs:
         c = _norm(named)
         if c not in seen and c.endswith(".py"):
+            # Seen from here on, whether it is kept or skipped, so that two
+            # globs matching one file give one note.
+            seen.add(c)
             # A caller's path is printed in the call map, so one that can't
             # be printed whole is skipped, wherever it was named.
             if _skip_unprintable(c):
@@ -309,13 +333,12 @@ def main() -> None:
             # Callers stay under the current directory: a symlink that
             # resolves outside it is not followed. Files elsewhere are
             # scanned only when a --callers glob itself points there, so a
-            # match that is under the current directory by its name, and
-            # outside it through a link, is skipped as well.
-            if (a.callers is None or not _outside_cwd(_lexical(named))) and (
+            # match that is named under the current directory, by whatever
+            # spelling, and lies outside it through a link, is skipped too.
+            if (a.callers is None or _named_under_cwd(named)) and (
                 _skip_outside_cwd(c)
             ):
                 continue
-            seen.add(c)
             callers.append(c)
 
     uses = collections.defaultdict(list)

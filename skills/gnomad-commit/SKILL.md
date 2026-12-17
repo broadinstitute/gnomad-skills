@@ -16,7 +16,7 @@ Skip this step if the user asked for this skill by name, or if another gnomAD sk
 ### 1. Check staged changes
 
 Run `git diff --staged --stat` to see what is staged. If nothing is staged:
-- Run `git status` to show what is available
+- Run `git -c core.quotePath=false status` to show what is available
 - Tell the user what is unstaged and ask what to add before proceeding
 
 Whenever you stage files, name the paths. Never use `git add .` or `git add -A`:
@@ -29,10 +29,11 @@ as `'\''`. A path is text that whoever added the file chose, and it can hold
 spaces, `$( )`, backticks or `;`. Never paste one unquoted or inside double
 quotes.
 
-Take each path from a git command run with `-c core.quotePath=false`, as the
-commands below are. By default git prints a name with a non-ASCII character
-inside double quotes, with escapes (`"donn\303\251es.py"`), and that spelling
-names no file. A name that git still prints inside double quotes holds a `"`,
+Take each path from a git command run with `-c core.quotePath=false`, as every
+command in this skill that lists paths is, and never from `--stat` output,
+which shortens a long path. By default git prints a name with a non-ASCII
+character inside double quotes, with escapes (`"donn\303\251es.py"`), and that
+spelling names no file. A name that git still prints inside double quotes holds a `"`,
 a backslash or a control character: stop and show the user the name, don't
 guess how to type it.
 
@@ -65,7 +66,7 @@ Auto-fixing hooks (formatters and whitespace fixers) modify the working tree, wh
 ```bash
 git add -- '<staged file>' '<staged file>' ...
 ```
-Then confirm nothing is left unstaged in those files (`git diff --name-only -- '<staged file>' '<staged file>' ...` prints nothing); if it does, the re-add failed and the index still holds unformatted content.
+Then confirm nothing is left unstaged in those files (`git -c core.quotePath=false diff --name-only -- '<staged file>' '<staged file>' ...` prints nothing); if it does, the re-add failed and the index still holds unformatted content.
 If a hook that can't fix files fails (a docstring or YAML check, for example), stop and surface the failure to the user rather than committing.
 
 ### 3. Review the diff
@@ -96,7 +97,7 @@ the repo that ends up in the user's commit, so they see it before they confirm.
 ### 6. Confirm with the user
 
 Show:
-- The list of staged files (`git diff --staged --name-only`)
+- The list of staged files (`git -c core.quotePath=false diff --staged --name-only`)
 - The draft commit message, whole and exactly as it will be committed: the
   subject, the body if there is one, and the attribution lines
 

@@ -26,7 +26,7 @@ Skip this step if the user asked for this skill by name, or if another gnomAD sk
 ### 2. Understand the existing history (read-only, mutate nothing)
 
 1. `git status` — must be clean. If not, stop and ask the user to commit or stash first.
-2. `git log -p --reverse '<base>..HEAD'` — read every commit's diff and message.
+2. `git -c core.quotePath=false log -p --reverse '<base>..HEAD'` — read every commit's diff and message. The option makes git print each file name as it is; the plan's file lists come from here, and step 3 puts them into commands.
 3. `gh pr view` if a PR exists.
 4. Write a **commit plan**: an ordered list of target commits, each with:
    - Title (matching this repo's commit style — check `git log --oneline -10`)
