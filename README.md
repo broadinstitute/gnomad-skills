@@ -2,7 +2,9 @@
 
 Shared [Claude Code skills](https://code.claude.com/docs/en/skills) for the
 gnomAD repos. One checkout, linked into `~/.claude/skills`, so the same skills
-are available in every repo and a `git pull` updates them.
+are available in every repo and a `git pull` updates them. It also has one
+shared hook, [gnomad-guard](#gnomad-guard), that stops risky commands before
+they run.
 
 The skills are written for, and used in, gnomad_qc, gnomad_methods,
 gnomad-constraint, gnomad_mnv, regional_missense_constraint and gnomad_chets.
@@ -46,6 +48,40 @@ description, or by typing their name. User-invoked skills only run when typed.
 - **[gnomad-find-base-branch](skills/gnomad-find-base-branch/SKILL.md)**: work
   out which branch the current one is based on. Used by the two skills above.
 
+## Hooks
+
+### gnomad-guard
+
+[`hooks/gnomad-guard.sh`](hooks/gnomad-guard.sh) is a PreToolUse hook that
+checks each command before it runs. It never runs anything itself: it blocks
+the call, asks you first with the reason in the permission prompt, or passes
+it on to the normal permission rules. It holds all the shared rules in one
+script.
+
+- **Git:** blocks a plain force-push (`--force`, `-f`, `+branch`), any
+  force-push to `main`, and a `--force-with-lease` push whose branch it can't
+  work out. Asks before every other push, including `--force-with-lease` on
+  your own branch, and before `gh pr merge`.
+
+It matches the command text, so it also catches spellings that permission
+rules miss, such as `git push origin main --force` or
+`bash -c 'git push --force'`. It leaves out text that is only data: commit
+and pull request messages, what `echo`, `printf` and `grep` are given, and
+heredocs written to a file, unless the command also runs a shell, a script
+or a `$( )`. It's a seatbelt, not a sandbox: a script that deletes data by
+itself isn't seen.
+
+Settings, as environment variables:
+
+- `GNOMAD_SKIP_GUARD=1` turns it off.
+
+Try it, and run its test cases:
+
+```bash
+echo '{"tool_name":"Bash","tool_input":{"command":"git push origin main --force"}}' | sh hooks/gnomad-guard.sh; echo "exit $?"
+sh tests/test_gnomad_guard.sh
+```
+
 ## Install
 
 ```bash
@@ -84,4 +120,14 @@ The symlinks point into the checkout, so that is all. Re-run
   Never by a path into `.claude/skills`, which is not where they live here.
 - Add it to the list above, and run `scripts/link-skills.sh` to try it.
 - Install the pre-commit hooks once (`pip install pre-commit && pre-commit
-  install`); they keep whitespace tidy and format `callmap.py`.
+  install`); they keep whitespace tidy, format `callmap.py` and run the
+  gnomad-guard test cases.
+
+## Changing gnomad-guard
+
+- Add a case to `tests/test_gnomad_guard.sh` for the command it got wrong,
+  see it fail, then change the rule in `hooks/gnomad-guard.sh`.
+- Put a new rule in its area's section of the hook, with a comment saying
+  what it catches and why, and add the area to the list above.
+- Keep it POSIX `sh` with `awk`, `grep`, `sed`, `tr` and `git`; it reads the
+  tool call with `jq`, or `python3` when `jq` is missing.
