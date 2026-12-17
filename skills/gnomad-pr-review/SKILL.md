@@ -156,12 +156,13 @@ Wait for answers.
    **Run git on the PR's files with its hooks, filters and diff programs off, from the first command to the last.** A plain `git worktree add` runs the repo's `post-checkout` hook, and runs each filter in the user's git config (Git LFS is the usual one) on the files that the PR's `.gitattributes` marks for it. Later commands there go on doing so with the user's filter and diff programs: `git status`, `git blame`, `git diff`, `git log -S`. All of it happens in a static review too, before anyone has agreed to run anything.
    - Build `{GIT}`, the way git is started for every command on a review worktree or a scratch copy of one:
      ```bash
-     git -c core.hooksPath=/dev/null \
+     git --literal-pathspecs -c core.hooksPath=/dev/null \
        -c filter.lfs.smudge= -c filter.lfs.clean= -c filter.lfs.process= -c filter.lfs.required=false \
        --attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904
      ```
      - Repeat the four `-c filter.<name>...` options for every filter name that `git -C <repo> config --get-regexp '^filter\.'` lists. Git skips a filter whose programs are empty.
      - `--attr-source` names git's empty tree, so git reads no `.gitattributes` at all and picks no filter or diff program for any file. It needs git 2.41 (`git version`). With an older git leave it out: the `-c` options and the next rule then do the work without it.
+     - `--literal-pathspecs` makes git take a path after `--` as it is written. Without it git reads `*`, `?` and `[` in a path as a pattern, quotes or not, so the diff of a PR file named `tests/test_[ab].py` would also show `tests/test_a.py`. A directory still stands for everything in it, and a pattern such as `'tests/*.py'` matches nothing.
      - Nothing in the user's git config is changed. The options hold for the one command they are written on.
    - Every `git diff`, `git log`, `git show` and `git blame` there also takes `--no-ext-diff --no-textconv`, whatever else it is given (`-p`, `-S`, `-G`, `-L`). A diff program can't be emptied the way a filter can (git stops with an error when it tries to run it), so these two options are what keeps the user's `diff.external`, `diff.<name>.command` and `diff.<name>.textconv` programs off the PR's files. They also keep a diff in git's own format, which the `@@` lines are read from. `git show '<commit>:<path>'` prints a file as it is and needs neither.
    - Create the worktree with it:
