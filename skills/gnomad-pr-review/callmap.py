@@ -22,20 +22,27 @@ normalized relative to the current directory.
 
 A FILE or a default caller that resolves outside the current directory, for
 example through a symlink, is skipped with a note on stderr: in a review those
-names come from the pull request. Only ``--callers`` globs may name files
-elsewhere.
+names come from the pull request. Only a ``--callers`` glob that itself points
+outside the current directory (``../other_repo/**/*.py``) may name files
+elsewhere; a match under the current directory that a symlink takes outside it
+is skipped like the others.
 
-A FILE or a caller whose path holds a control character or a line break is
-skipped the same way, wherever it was named, so that no file name can add
-lines to the output.
+A FILE or a caller whose path holds a control character, a line break or bytes
+that are not valid text is skipped the same way, wherever it was named, so
+that no file name can add lines to the output and every name printed can be
+typed back into a command.
+
+A file that cannot be read or parsed is skipped with a note on stderr, and the
+map is built from the rest. A FILE that does not exist is an error.
 
 Output: one line per function or module-level name that is used from a
 different area, with every caller as ``path:line(enclosing_function)``. A
 function that uses the name more than once is listed once, at its first use,
 followed by the number of uses (``x3``). A path is always one token: one that
-holds a space, a double quote, a backslash or a non-ASCII character is printed
-as a JSON string (``"my dir/test_a.py":12(test_x)``), much as git quotes such
-a path.
+holds anything other than ASCII letters, digits, ``.``, ``_``, ``/`` and ``-``
+is printed as a JSON string (``"my dir/test_a.py":12(test_x)``), much as git
+quotes such a path. That covers the characters this format uses itself
+(``:``, ``(``, ``)``, ``,``), so a file name cannot pass for a second caller.
 """
 
 import argparse
@@ -44,6 +51,7 @@ import collections
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import unicodedata
@@ -55,35 +63,53 @@ def _norm(path: str) -> str:
     return os.path.relpath(os.path.realpath(path))
 
 
+# The characters a path can hold and still be printed as it is.
+_PLAIN_PATH = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def _lexical(path: str) -> str:
+    """Return a path relative to the current directory, with no link followed."""
+    return os.path.relpath(os.path.abspath(path))
+
+
 def _quoted(path: str) -> str:
     """
     Return a path as one token on one line, for printing.
 
-    A plain path comes back as it is. One that holds a space, a double quote,
-    a backslash, a control character or a non-ASCII character comes back as a
-    JSON string, so it cannot pass for separate words or lines of the output:
-    in a review the pull request chooses the name.
+    A path of ASCII letters, digits, ``.``, ``_``, ``/`` and ``-`` comes back
+    as it is. Any other comes back as a JSON string, so it cannot pass for
+    separate words or lines of the output, or for the ``:``, ``(``, ``)`` and
+    ``,`` that set one caller apart from the next: in a review the pull
+    request chooses the name.
     """
     # On Windows the separator is a backslash, which is as plain there as "/".
-    plain = path.replace(os.sep, "/")
-    if plain.isascii() and plain.isprintable() and not set(plain) & set(' "\\'):
+    if _PLAIN_PATH.fullmatch(path.replace(os.sep, "/")):
         return path
     return json.dumps(path)
 
 
-def _skip_control_chars(path: str) -> bool:
+def _skip_unprintable(path: str) -> bool:
     """
-    Report whether a normalized path holds a control character or a line break.
+    Report whether a normalized path holds a character that can't be printed.
 
-    A path that does is noted on stderr, so the caller only has to skip it.
+    That is a control character, a line break, or a lone surrogate, which is
+    how a byte that isn't valid text in the file system's encoding comes back
+    from ``os.fsdecode``. A path that does is noted on stderr, so the caller
+    only has to skip it.
     """
-    if any(unicodedata.category(ch) in ("Cc", "Zl", "Zp") for ch in path):
+    if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in path):
         print(
-            f"# skipped {_quoted(path)}: control character or line break in the path",
+            f"# skipped {_quoted(path)}: control character, line break or"
+            " invalid text in the path",
             file=sys.stderr,
         )
         return True
     return False
+
+
+def _outside_cwd(path: str) -> bool:
+    """Report whether a path relative to the current directory lies outside it."""
+    return path == os.pardir or path.startswith(os.pardir + os.sep)
 
 
 def _skip_outside_cwd(path: str) -> bool:
@@ -92,16 +118,43 @@ def _skip_outside_cwd(path: str) -> bool:
 
     A path that does is noted on stderr, so the caller only has to skip it.
     """
-    if path == os.pardir or path.startswith(os.pardir + os.sep):
-        print(f"# skipped {path}: outside the current directory", file=sys.stderr)
+    if _outside_cwd(path):
+        print(
+            f"# skipped {_quoted(path)}: outside the current directory",
+            file=sys.stderr,
+        )
         return True
     return False
 
 
-def _defs(path: str) -> Dict[str, int]:
-    """Return top-level function and assigned names in a file with their lines."""
+def _parse(path: str) -> Optional[ast.Module]:
+    """
+    Return a file's syntax tree, or None if it can't be read or parsed.
+
+    A file that can't is noted on stderr, so the caller only has to skip it.
+    The note names the kind of failure and not the error's own text, which can
+    quote the file.
+    """
+    try:
+        with open(path) as fh:
+            return ast.parse(fh.read())
+    except OSError as e:
+        reason = e.strerror or "cannot be read"
+    except SyntaxError as e:
+        reason = f"syntax error at line {e.lineno}"
+    except RecursionError:
+        reason = "nested too deeply to parse"
+    except (ValueError, MemoryError) as e:
+        # UnicodeDecodeError is a ValueError, as is a NUL byte in the source.
+        reason = type(e).__name__
+    print(f"# skipped {_quoted(path)}: {reason}", file=sys.stderr)
+    return None
+
+
+def _defs(tree: ast.Module) -> Dict[str, int]:
+    """Return a module's top-level function and assigned names with their lines."""
     out = {}
-    for node in ast.parse(open(path).read()).body:
+    for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             out[node.name] = node.lineno
         elif isinstance(node, ast.Assign):
@@ -186,8 +239,11 @@ def main() -> None:
         # character in it is skipped. A FILE also stays under the current
         # directory, like a default caller: a symlink in the repository must
         # not get a file elsewhere read.
-        if _skip_control_chars(f) or _skip_outside_cwd(f):
+        if _skip_unprintable(f) or _skip_outside_cwd(f):
             continue
+        # A FILE that isn't there is a mistyped argument, not a file to skip.
+        if not os.path.isfile(f):
+            p.error(f"FILE {_quoted(f)} is not a file")
         files.append(f)
     if not files:
         p.error("no FILE is left to map: each one was skipped")
@@ -198,7 +254,10 @@ def main() -> None:
         f, lines = s.rsplit(":", 1)
         f = _norm(f)
         if f not in area_set:
-            p.error(f"--split file {f} is not one of the FILEs: {', '.join(files)}")
+            p.error(
+                f"--split file {_quoted(f)} is not one of the FILEs:"
+                f" {', '.join(_quoted(x) for x in files)}"
+            )
         splits[f] = sorted(int(x) for x in lines.split(","))
 
     # Label areas by basename, or by path when two FILEs share a basename.
@@ -217,10 +276,14 @@ def main() -> None:
 
     # (defining file, name) -> line. Keyed by file so the same name defined in
     # two areas stays distinct; uses are resolved through imports.
+    # An area file is parsed once, here; one that can't be parsed has no
+    # names to map, and the rest of the map is still built.
+    area_trees = {f: _parse(f) for f in files}
     defs: Dict[Tuple[str, str], int] = {}
-    for f in files:
-        for name, line in _defs(f).items():
-            defs[(f, name)] = line
+    for f, tree in area_trees.items():
+        if tree is not None:
+            for name, line in _defs(tree).items():
+                defs[(f, name)] = line
 
     def _area_file(stem: str) -> Optional[str]:
         """Return the area file a module stem points to, if any."""
@@ -236,27 +299,29 @@ def main() -> None:
         else [c for g in a.callers for c in glob.glob(g, recursive=True)]
     )
     seen = set(callers)
-    for c in globs:
-        c = _norm(c)
+    for named in globs:
+        c = _norm(named)
         if c not in seen and c.endswith(".py"):
-            # A caller's path is printed in the call map, so one with a
-            # control character in it is skipped, wherever it was named.
-            if _skip_control_chars(c):
+            # A caller's path is printed in the call map, so one that can't
+            # be printed whole is skipped, wherever it was named.
+            if _skip_unprintable(c):
                 continue
-            # Default callers stay under the current directory: a symlink
-            # that resolves outside it is not followed. Files elsewhere are
-            # scanned only when --callers names them.
-            if a.callers is None and _skip_outside_cwd(c):
+            # Callers stay under the current directory: a symlink that
+            # resolves outside it is not followed. Files elsewhere are
+            # scanned only when a --callers glob itself points there, so a
+            # match that is under the current directory by its name, and
+            # outside it through a link, is skipped as well.
+            if (a.callers is None or not _outside_cwd(_lexical(named))) and (
+                _skip_outside_cwd(c)
+            ):
                 continue
             seen.add(c)
             callers.append(c)
 
     uses = collections.defaultdict(list)
     for src in callers:
-        try:
-            tree = ast.parse(open(src).read())
-        except (OSError, SyntaxError, UnicodeDecodeError) as e:
-            print(f"# skipped {src}: {e}", file=sys.stderr)
+        tree = area_trees[src] if src in area_trees else _parse(src)
+        if tree is None:
             continue
 
         # Dotted module aliases (``import pkg.mod as alias``, ``from pkg import
@@ -279,8 +344,8 @@ def main() -> None:
                     if al.name == "*":
                         if mod_file:
                             print(
-                                f"# {src}:{node.lineno}: star import from"
-                                f" {mod_file}; its names are not tracked",
+                                f"# {_quoted(src)}:{node.lineno}: star import from"
+                                f" {_quoted(mod_file)}; its names are not tracked",
                                 file=sys.stderr,
                             )
                         continue
@@ -339,7 +404,14 @@ def main() -> None:
                     return
                 self.generic_visit(n)
 
-        V().visit(tree)
+        try:
+            V().visit(tree)
+        except RecursionError:
+            print(
+                f"# {_quoted(src)}: nested too deeply to scan in full;"
+                " some of its calls may be missing",
+                file=sys.stderr,
+            )
 
     for (f, name), line in sorted(defs.items(), key=lambda kv: (kv[0][0], kv[1])):
         u = uses[(f, name)]

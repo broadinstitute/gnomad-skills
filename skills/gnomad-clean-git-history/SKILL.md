@@ -49,7 +49,7 @@ Skip this step if the user asked for this skill by name, or if another gnomAD sk
 
    Map every original commit into exactly one target commit.
 
-   Target commits must own disjoint sets of files: step 3 stages whole files, so one file's changes can't be split across commits that way. If two original commits edit the same file and belong in different target commits, either merge those target commits or plan to commit an intermediate version of the file in the earlier one. When the earlier target commit absorbs the file's earlier original commits, that version is exactly `git show <last-absorbed-commit>:<file>`; otherwise it has to be edited by hand. Say which in the plan, so the user approves it.
+   Target commits must own disjoint sets of files: step 3 stages whole files, so one file's changes can't be split across commits that way. If two original commits edit the same file and belong in different target commits, either merge those target commits or plan to commit an intermediate version of the file in the earlier one. When the earlier target commit absorbs the file's earlier original commits, that version is exactly `git show '<last-absorbed-commit>:<file>'`; otherwise it has to be edited by hand. Say which in the plan, so the user approves it.
 
 5. Present the plan to the user and ask for explicit approval before touching anything.
 
@@ -65,10 +65,10 @@ Skip this step if the user asked for this skill by name, or if another gnomAD sk
    other steps, such as running hooks and confirming each commit: the plan is
    already approved, and a hook that reformats a file would make the check in
    step 4 fail.
-   - `git add <specific files>`
+   - `git add -- '<file>' '<file>' ...`
    - For a file the plan splits across commits: copy its final version to a
      temporary path outside the repo, write the intermediate version into the
-     file (`git show <commit>:<file> > <file>`, or the hand-edited version),
+     file (`git show '<commit>:<file>' > '<file>'`, or the hand-edited version),
      `git add` it, and copy the final version back after committing. This works
      for files the branch added, which are untracked after the reset.
    - `git diff --staged` — read the full diff and confirm it matches the plan before committing

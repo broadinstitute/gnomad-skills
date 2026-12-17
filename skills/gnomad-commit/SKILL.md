@@ -29,36 +29,43 @@ as `'\''`. A path is text that whoever added the file chose, and it can hold
 spaces, `$( )`, backticks or `;`. Never paste one unquoted or inside double
 quotes.
 
+Take each path from a git command run with `-c core.quotePath=false`, as the
+commands below are. By default git prints a name with a non-ASCII character
+inside double quotes, with escapes (`"donn\303\251es.py"`), and that spelling
+names no file. A name that git still prints inside double quotes holds a `"`,
+a backslash or a control character: stop and show the user the name, don't
+guess how to type it.
+
 ### 2. Run pre-commit hooks
 
 Always run the repo's pre-commit hooks on the staged files before reviewing, so the commit matches what CI enforces. This runs even if the user has not installed the git hook. If the repo has no `.pre-commit-config.yaml`, skip this step.
 
 Capture the staged file list first (only run hooks on staged files — never all files, to avoid reformatting unrelated code). Leave out files staged for deletion: the hooks have nothing to check there.
 ```bash
-git diff --staged --name-only --diff-filter=d
+git -c core.quotePath=false diff --staged --name-only --diff-filter=d
 ```
 If that list is empty (everything staged is a deletion), skip the rest of this step: there is nothing for the hooks to check, and the commands below would run on every file instead of none.
 
 Then check whether any of those files also has unstaged changes:
 ```bash
-git diff --name-only -- <staged files>
+git -c core.quotePath=false diff --name-only -- '<staged file>' '<staged file>' ...
 ```
 A file listed here is only partly staged. The hooks reformat the whole file on disk, and re-staging it after they run (below) would also stage the changes the user deliberately left out. Tell the user which files are partly staged and ask how to proceed before running the hooks; do not re-stage those files without their OK.
 
 Run the hooks scoped to the staged files:
 ```bash
-pre-commit run --files <staged files>
+pre-commit run --files '<staged file>' '<staged file>' ...
 ```
-- If `pre-commit` is not on PATH, try `python -m pre_commit run --files <staged files>`.
+- If `pre-commit` is not on PATH, try `python -m pre_commit run --files '<staged file>' '<staged file>' ...`.
 - If pre-commit is unavailable entirely, fall back to running the tools listed in `.pre-commit-config.yaml` directly on the staged files, using the versions pinned in `requirements-dev.txt` / the config's `rev:` (a throwaway venv is fine). Ensure Python version is compatible with the pre-commit tools. Pass each tool only the staged files that match its hook's `files:` and `exclude:` patterns, with the hook's `args:`; some hooks only cover part of the repo, and running them on other files reformats code CI leaves alone.
 - If neither pre-commit nor the individual tools can be run, tell the user the hooks could not run and why, and ask how to proceed — do NOT silently commit unformatted code.
 - If one hook can't run because its tool isn't installed (for example R hooks that need `Rscript` and their packages), say which hooks didn't run; don't count them as passed.
 
 Auto-fixing hooks (formatters and whitespace fixers) modify the working tree, which unstages those edits. Re-stage the same paths and re-run until the hooks pass cleanly:
 ```bash
-git add -- <staged files>
+git add -- '<staged file>' '<staged file>' ...
 ```
-Then confirm nothing is left unstaged in those files (`git diff --name-only -- <staged files>` prints nothing); if it does, the re-add failed and the index still holds unformatted content.
+Then confirm nothing is left unstaged in those files (`git diff --name-only -- '<staged file>' '<staged file>' ...` prints nothing); if it does, the re-add failed and the index still holds unformatted content.
 If a hook that can't fix files fails (a docstring or YAML check, for example), stop and surface the failure to the user rather than committing.
 
 ### 3. Review the diff
