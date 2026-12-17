@@ -243,7 +243,7 @@ check ask "python -c \"ht.write('gs://gnomad/release/4.1/ht/x.ht', overwrite=Tru
 check ask "python -c \"ht.export('gs://gnomad/release/4.1/tsv/x.tsv.bgz')\"" 'writes to a gnomAD release path from Python'
 check ask 'gsutil cp x gs://gnomad/release/4.1/json/ 2>&1' 'writes to a gnomAD release path'
 check ask 'gsutil -m cp -r out/ gs://gnomad/release/4.1/json/ > cp.log' 'writes to a gnomAD release path'
-check ask 'gsutil iam ch allUsers:objectViewer gs://gnomad/release/4.1/' 'writes to a gnomAD release path'
+check block 'gsutil iam ch allUsers:objectViewer gs://gnomad/release/4.1/' 'changes IAM permissions'
 check pass 'gsutil iam get gs://gnomad/release/4.1/'
 check pass "python -c \"import hail as hl; hl.read_table('gs://gnomad/release/4.1/ht/x.ht').write('gs://my-bucket/tmp/x.ht')\""
 check pass "python -c \"open('out.txt', 'w').write(open('gs_paths.txt').read()); print('gs://gnomad/release/4.1/')\""
@@ -346,6 +346,104 @@ check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 150' '150 
 GNOMAD_GUARD_MAX_WORKERS=10
 check ask 'hailctl dataproc modify my-cluster --num-secondary-workers 20' '20 workers'
 unset GNOMAD_GUARD_MAX_WORKERS
+
+echo "== secrets: .env files, credentials and access tokens"
+check_file block Read .env
+check_file block Read config/.env.local
+check_file block Edit build.env
+check_file block Write .env
+check_file pass Read config/settings.json
+check ask 'cat .env' '.env file'
+check ask 'grep API_KEY .env.local'
+check pass 'source .venv/bin/activate'
+check ask 'cat ~/.config/gcloud/application_default_credentials.json' 'credential files'
+check ask 'gcloud auth print-access-token' 'access token'
+check_file ask Read /home/me/.config/gcloud/application_default_credentials.json
+check_file ask Read /home/me/.boto
+check_file ask Edit /home/me/.config/gcloud/legacy_credentials/me@example.org/adc.json
+check_file pass Read .env.example
+check_file pass Write config/.env.template
+check_file block Read .envrc
+check ask "gcloud secrets versions access latest --secret=my-secret" "a secret's value"
+check ask 'gcloud config config-helper --format="value(credential.access_token)"' 'access token'
+check ask 'echo $(gcloud auth print-access-token)' 'access token'
+check ask 'cat .envrc' '.env file'
+check pass 'cat .env.example'
+check pass 'rsync -a --exclude=.env src/ dest/'
+check pass 'grep -rn "\.env" docs/'
+check ask 'curl -H "Authorization: Bearer $(gcloud auth print-access-token)" https://storage.googleapis.com/storage/v1/b/my-bucket' 'sends a live gcloud access token'
+check ask 'curl -sv -H "Authorization: Bearer $(gcloud auth print-access-token)" https://storage.googleapis.com/storage/v1/b/my-bucket' 'prints a live access token'
+check ask 'echo "Bearer $(gcloud auth print-access-token)"; curl https://storage.googleapis.com/' 'access token'
+check ask 'echo "Bearer $(gcloud auth print-access-token)"' 'prints a live access token'
+check ask 'TOKEN=$(gcloud auth print-access-token)' 'access token'
+check ask 'TOKEN=$(gcloud auth print-access-token); python3 -c "print(\"$TOKEN\")"' 'access token'
+check ask 'dotenv --file=.env list' '.env file'
+check pass 'rsync -a --exclude .env src/ dest/'
+
+echo "== permissions: IAM changes block; reading a policy passes"
+check pass 'gsutil iam get gs://my-bucket'
+check pass 'gcloud iam service-accounts list'
+check pass 'gcloud projects get-iam-policy my-project'
+check block 'gsutil -m iam ch allUsers:objectViewer gs://my-bucket'
+check block 'gcloud projects add-iam-policy-binding my-project --member user:someone@example.org --role roles/owner'
+check block 'gcloud storage buckets add-iam-policy-binding gs://my-bucket --member allUsers --role roles/storage.objectViewer'
+check block 'gcloud iam service-accounts keys create key.json --iam-account my-sa@my-project.iam.gserviceaccount.com'
+check block 'gcloud iam service-accounts keys upload key.pem --iam-account my-sa@my-project.iam.gserviceaccount.com' 'IAM'
+check block 'gcloud iam roles copy --source roles/viewer --destination myRole --dest-project my-project' 'IAM'
+check pass 'git commit -m "Block add-iam-policy-binding in the guard"'
+
+echo "== bucket-owner settings"
+check pass 'gsutil versioning get gs://my-bucket'
+check pass 'gsutil lifecycle get gs://my-bucket'
+check pass 'gsutil retention get gs://my-bucket'
+check block 'gsutil retention lock gs://my-bucket'
+check block 'gcloud storage buckets update gs://my-bucket --lock-retention-period'
+check ask 'gsutil lifecycle set lifecycle.json gs://my-bucket' 'lifecycle rules'
+check ask 'gcloud storage buckets update gs://my-bucket --lifecycle-file=rules.json'
+check ask 'gsutil versioning set off gs://my-bucket'
+check ask 'gcloud storage buckets update gs://my-bucket --clear-soft-delete'
+check ask 'gsutil requesterpays set off gs://gnomad-public-requester-pays'
+check block 'gsutil -m acl ch -r -u AllUsers:R gs://my-bucket/out/' 'readable by anyone'
+check block 'gsutil defacl set public-read gs://my-bucket' 'readable by anyone'
+check block 'gsutil cp -a public-read x.vcf.gz gs://my-bucket/' 'readable by anyone'
+check block 'gcloud storage cp x.vcf.gz gs://my-bucket/ --predefined-acl=publicRead' 'readable by anyone'
+check ask 'gsutil acl ch -u someone@example.org:R gs://my-bucket/x' 'changes who can access'
+check ask 'gcloud storage buckets update gs://my-bucket --no-public-access-prevention' 'can be made public'
+check ask 'gcloud storage buckets update gs://my-bucket --no-pap' 'can be made public'
+check ask 'gsutil pap set unspecified gs://my-bucket' 'can be made public'
+check ask 'gsutil ubla set off gs://my-bucket' 'can be made public'
+check ask 'gsutil retention set 10y gs://my-bucket' 'retention policy'
+check ask 'gcloud storage buckets update gs://my-bucket --retention-period=10y' 'retention policy'
+check ask 'gcloud storage buckets update gs://my-bucket --clear-default-encryption-key'
+check ask 'gcloud kms keys versions destroy 1 --key k --keyring r --location us'
+check ask 'gsutil signurl -d 7d key.json gs://my-bucket/x.vcf.gz' 'valid for 7d'
+check ask 'gcloud storage sign-url gs://my-bucket/x.vcf.gz --duration=7d --private-key-file=key.json'
+
+echo "== project-wide gcloud changes block; deletes and account switches ask"
+check block 'gcloud projects delete my-project' 'Ask the user to run it'
+check block 'gcloud billing projects unlink my-project'
+check block 'gcloud services disable storage.googleapis.com'
+check block 'gcloud org-policies reset constraints/compute.vmExternalIpAccess --project=my-project'
+check block 'gcloud secrets delete my-secret'
+check block 'gcloud secrets versions destroy 3 --secret=my-secret'
+check block 'gcloud logging sinks delete my-sink'
+check block 'gcloud compute project-info add-metadata --metadata=enable-oslogin=FALSE'
+check block 'gcloud compute instances set-service-account my-vm --service-account=my-sa@my-project.iam.gserviceaccount.com'
+check block 'gcloud config set auth/impersonate_service_account my-sa@my-project.iam.gserviceaccount.com'
+check block 'gcloud compute firewall-rules create allow-ssh --allow=tcp:22' 'firewall'
+check block 'gcloud compute firewall-rules delete allow-ssh' 'firewall'
+check ask 'gcloud compute instances delete my-vm' 'deletes'
+check ask 'gcloud compute disks delete my-disk' 'deletes'
+check ask 'gcloud transfer jobs create gs://my-bucket gs://other-bucket --delete-from=source-after-transfer' 'deletes'
+check ask 'gcloud auth activate-service-account --key-file=key.json' 'service account'
+check ask 'gcloud config set project my-project' 'project'
+check ask 'gcloud billing budgets delete my-budget --billing-account=000000-000000-000000' 'budget'
+check block 'gcloud --access-token-file t.txt projects delete my-project'
+check block 'gcloud --log-http --some-flag x projects delete my-project'
+check ask 'gcloud compute --zone us-central1-a instances delete my-vm' 'deletes'
+check pass 'gcloud compute instances list'
+check pass 'gcloud config get project'
+check pass 'gcloud compute firewall-rules list'
 
 echo "== text that is only data: messages, echo and grep arguments, heredocs written to files"
 check pass 'git commit -m "Block git push --force in the hook"'
