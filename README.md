@@ -68,6 +68,13 @@ script.
   `find -delete` or `-exec rm`, `git reset --hard`, `git clean -f`, a
   `git checkout` or `git restore` of files, `git worktree remove --force`,
   `git stash drop` and a forced `git branch` delete.
+- **GCS:** asks before deleting data (`gsutil rm`, `rsync -d`, a Python
+  `rmtree` or blob delete), writing to a gnomAD release path,
+  `--overwrite` without `--test` in a Python or `hailctl` command, reading
+  the requester-pays bucket, `--requester-pays-allow-all`, and
+  `hailctl config set gcs_requester_pays/project`. Blocks a billing project
+  on a bucket it doesn't know is requester-pays, and settings that bill
+  every bucket.
 
 It matches the command text, so it also catches spellings that permission
 rules miss, such as `git push origin main --force` or
@@ -80,6 +87,7 @@ itself isn't seen.
 Settings, as environment variables:
 
 - `GNOMAD_SKIP_GUARD=1` turns it off.
+- `GNOMAD_GUARD_RP_BUCKETS` names more requester-pays buckets, as `a|b`.
 
 Try it, and run its test cases:
 
