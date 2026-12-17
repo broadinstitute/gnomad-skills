@@ -169,7 +169,7 @@ Wait for answers.
      GIT_LFS_SKIP_SMUDGE=1 {GIT} -C <repo> worktree add --detach {REVIEW_DIR}/repo <commit>
      ```
    - From then on, start every git command that touches a review worktree with `{GIT}`, never with plain `git`: `{GIT} -C {REPO_PATH} status --short`, `{GIT} -C {REPO_PATH} diff --no-ext-diff --no-textconv ...`, `{GIT} -C <repo> worktree remove ...` (Phase 8), and `{GIT} clone` for a scratch copy. `{GIT}` goes into the brief, so the reviewers do the same.
-   - Files stored in Git LFS are then small pointer files in the worktree. If the user approved running the PR's code (Q2) and the tests need those files, say so and ask before running `git lfs pull` there.
+   - Files stored in Git LFS are then small pointer files in the worktree, and they stay that way: don't run `git lfs pull` in a review. With the filters off, git would see the pulled files as changed, and Phase 8 could not remove the worktree. Tests that need those files are not run; say which ones in the write-up.
 2. **Test environment**, if approved:
    - Create the venv in `{REVIEW_DIR}/venv` with `uv venv --python <CI's version>` (or `python -m venv` if uv isn't installed). If the repo has no CI config, use the Python and Hail versions of the user's environment.
    - Install in the same order CI does (or the repo's `requirements*.txt` if there is no CI), then check that `hl.version()` matches CI's Hail.
@@ -178,6 +178,7 @@ Wait for answers.
    ```bash
    PYTHONPATH={GNOMAD_METHODS_PATH}:{OTHER_REPO_PATHS}:{REPO_PATH} \
    HAIL_QUERY_BACKEND=spark \
+   HAIL_LOG_DIR={REVIEW_DIR}/scratch \
    PYSPARK_SUBMIT_ARGS="--conf spark.driver.bindAddress=127.0.0.1 --conf spark.driver.host=127.0.0.1 --conf spark.ui.enabled=false --driver-memory 4g pyspark-shell" \
    python -m pytest -q -rfEsxX --durations=10 -p no:cacheprovider
    ```
@@ -247,8 +248,9 @@ With a static review (Q2), nothing in this phase runs the PR's code: no Hail, Sp
 - **Run repros one JVM at a time.** Batch several into one script so Hail starts once. Print `RESULT ...` lines and grep for them.
 - **Run repros with `PYTHONPATH={GNOMAD_METHODS_PATH}:{OTHER_REPO_PATHS}:{REPO_PATH}`**, replacing any existing value, so they import the copies the reviewers read. First print `gnomad.__path__`, and the `__path__` of each other repo's package, and check that each starts in its copy.
 - **Run repros with `HAIL_QUERY_BACKEND=spark` as well**, as the tests are (Phase 2), and never pass `backend=` to `hl.init`. Without it Hail takes its backend from the user's own Hail settings, and where those name Hail Batch a repro would be submitted there, which the read-only rule forbids. This goes for every command of the review that starts Hail: the repros, the runs that break the code on purpose, the test-gap fixes, and Phase 6's end-to-end runs and comparisons.
+- **Give those same commands `HAIL_LOG_DIR={REVIEW_DIR}/scratch`**, as the tests have (Phase 2). Without it Hail writes its log file into the current directory, which is `{REPO_PATH}`, and in a repo that doesn't ignore `hail-*.log` Phase 8 then can't remove the worktree.
 - **Give those same commands the tests' `PYSPARK_SUBMIT_ARGS`** (Phase 2), with its `spark.driver.bindAddress=127.0.0.1`, `spark.driver.host=127.0.0.1` and `spark.ui.enabled=false`. Without the first two the Spark driver of a repro listens on an address of the network the machine is on, with no authentication, and whether Spark starts at all depends on the machine's host name resolving. Without the third, Spark's web UI listens on port 4040 on every address of the machine, wherever the driver is bound, with no login and with links that kill jobs. Hail runs the same without the UI.
-- For CI claims, read the logs with `gh run view <id> --log-failed` (read-only). Check that the run's branch has the same tests and config as the PR.
+- For CI claims, read the logs with `gh run view <id> -R <owner>/<repo> --log-failed` (read-only). Check that the run's branch has the same tests and config as the PR.
 - **For "this test can't catch X" claims, break the code on purpose.** Monkeypatch the function with the logic removed (`inspect.getsource` → edit → `exec`), and show that the test still passes.
 - Drop or downgrade anything that doesn't hold, or whose trigger can't happen on real data or a normal run. List each dropped finding in a few words under "Considered, not raised". Fix wrong line numbers.
 
@@ -279,7 +281,7 @@ Do steps 1–3 and 5 for each High finding before presenting results, and step 4
    - Does other code (upstream, downstream, or in gnomad_methods) already handle it?
    - What did the base branch do? Is this actually new? If releases were cut from the PR branch, also compare against the last release, not only `{REMOTE}/<base>`.
    - Does the draft comment overstate the problem?
-2. **Unless the user chose static review only, reproduce it through the real public functions, chained the way the pipeline chains them** (with Phase 5's `PYTHONPATH`, `HAIL_QUERY_BACKEND=spark` and `PYSPARK_SUBMIT_ARGS`), not only the helper where the bug lives.
+2. **Unless the user chose static review only, reproduce it through the real public functions, chained the way the pipeline chains them** (with Phase 5's `PYTHONPATH`, `HAIL_QUERY_BACKEND=spark`, `HAIL_LOG_DIR` and `PYSPARK_SUBMIT_ARGS`), not only the helper where the bug lives.
    - Reuse test fixtures by importing the test module (add `tests/...` to `sys.path`).
    - Monkeypatch fixture constants to add the case you need.
    - Checkpoint intermediate Tables to `{REVIEW_DIR}/repros/` so a failed later step doesn't redo everything.
