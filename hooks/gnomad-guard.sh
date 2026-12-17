@@ -105,6 +105,9 @@ gitcmd() {
         && has "${word_start}git([[:space:]]+((-[cC]|--git-dir|--work-tree|--namespace|--config-env)[[:space:]]+[^[:space:]]+|--?[[:alnum:]][[:alnum:]-]*(=[^[:space:]]*)?))*[[:space:]]+($1)[[:space:]]"
 }
 
+# Set by a local delete, so the reason adds once what rewind can bring back.
+lost_note=""
+
 # The absolute form of directory $1, relative to directory $2. Prints nothing
 # and fails when it can't be followed: a variable, cd -, or a relative path
 # from an unknown place.
@@ -380,10 +383,15 @@ END {
 # ---------------------------------------------------------------------------
 # Split the command and check each part
 # ---------------------------------------------------------------------------
-# One part per line: $( and backticks become spaces, quotes and brackets are
-# dropped, and the command is cut at && || ; | &. Each part starts with the
-# operator before it (; for the first part of a line) and a tab.
-segs=$(printf '%s\n' "$clean" | tr '\t' ' ' | sed 's/\$(/ /g' | tr "\`\"'(){}" '       ' \
+# One part per line: $( and backticks become spaces, ${VAR} becomes $VAR, a
+# quote before / * or ? is dropped (so "$DIR"/x stays one word), other quotes
+# and brackets become spaces, and the command is cut at && || ; | &.
+# Each part starts with the operator before it (; for the first part of a
+# line) and a tab.
+segs=$(printf '%s\n' "$clean" | tr '\t' ' ' \
+    | sed -e 's/\$(/ /g; s/\${\([A-Za-z_][A-Za-z0-9_]*\)\(:-[^}]*\)\{0,1\}}/$\1\2/g' \
+        -e "s/[\"']\([/*?]\)/\1/g" \
+    | tr "\`\"'(){}" '       ' \
     | awk '{
         op = ";"; rest = $0
         while (match(rest, /&&|\|\||;|\||&/)) {
@@ -543,6 +551,155 @@ for seg in $segs; do
         add_ask "merges a pull request"
     fi
 
+    # -----------------------------------------------------------------------
+    # Local work that rewind can't bring back
+    # -----------------------------------------------------------------------
+    # Claude Code's rewind brings a file back only if Claude edited it with its
+    # own tools in this session, so a shell command that deletes or resets
+    # other files can lose work for good. These ask first, and the reason
+    # says so:
+    #   - rm of anything but scratch folders (tmp, temp, caches, build, dist,
+    #     something named under $TMPDIR when it's set and the command doesn't
+    #     set it), whatever comes before it (sudo, xargs, bash -c, find -exec
+    #     sh -c, git submodule foreach, then, FOO=1, /bin/rm). A path through
+    #     .. or with any other variable in it isn't scratch, and neither is
+    #     $TMPDIR itself or $TMPDIR/*, which is /* when it's unset. rm as a subcommand (gsutil rm, docker rm, git
+    #     rm without -f) or an argument (grep rm, command -v rm) isn't a
+    #     delete.
+    #   - find -delete, or find -exec, -execdir or -ok rm
+    #   - git reset --hard, git clean -f (not -n, a dry run), a git checkout
+    #     of files (-f, --, ., a wildcard, or a name that is a file where git
+    #     runs), git restore (not just --staged), git switch
+    #     --discard-changes, git worktree remove --force
+    #   - git stash drop or clear, and a forced git branch delete (-D, -d -f,
+    #     --delete --force), which lose commits rather than files
+    if tok 'rm'; then
+        # "rm", the number of targets, and the ones that aren't scratch.
+        # $TMPDIR is scratch only when it's set here and the command can't
+        # set it: no TMPDIR other than $TMPDIR (TMP""DIR counts), no eval or
+        # source.
+        tmpset=${TMPDIR:+1}
+        printf '%s' "$clean" | tr -d "\"'\\\\" \
+            | grep -Eq '(^|[^${A-Za-z0-9_])TMPDIR|(^|[^A-Za-z0-9_])(eval|source)([^A-Za-z0-9_]|$)' && tmpset=""
+        rm_out=$(printf '%s' "$s" | awk -v tmpd="${TMPDIR:-/tmp}" -v tmpset="$tmpset" '
+        function scratch(p,   n, c, j) {
+            if (p ~ /(^|\/)\.\.(\/|$)/) return 0
+            if (p ~ /^\$TMPDIR([^A-Za-z0-9_]|$)/) return (tmpset && p ~ /^\$TMPDIR\/[^\/*?[$]/)
+            if (index(p, "$")) return 0
+            if (index(p, tmpd "/") == 1) return 1
+            n = split(p, c, "/")
+            for (j = 1; j <= n; j++)
+                if (c[j] ~ /^(tmp|temp|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|build|dist|node_modules|.*\.egg-info)$/) return 1
+            return 0
+        }
+        {
+            # Each rm, unless it belongs to the word before it (skipping
+            # options and their values): a subcommand (gsutil rm, docker rm,
+            # git rm without -f) or an argument (grep rm, command -v rm).
+            # find -exec rm is left to the find rule.
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^-(exec|execdir|ok|okdir)$/) { i++; continue }
+                if ($i !~ /^\\?([^:]*\/)?rm$/) continue
+                j = i - 1; v = 0
+                while (j >= 1) {
+                    if ($j ~ /^-/) { if ($j ~ /^-[vV]$/) v = 1; j--; continue }
+                    if (j > 1 && $(j - 1) ~ /^-/ && $(j - 1) !~ /=/) { j -= 2; continue }
+                    break
+                }
+                x = (j >= 1) ? $j : ""; sub(/^.*\//, "", x)
+                if (x == "git") {
+                    for (k = i + 1; k <= NF && $k != "--"; k++) if ($k ~ /^(-[A-Za-z]*f[A-Za-z]*|--force)$/) x = ""
+                }
+                if (x ~ /^(gsutil|storage|docker|podman|container|image|npm|pnpm|yarn|brew|git|grep|egrep|fgrep|rg|man|which|type|alias|help|whatis)$/ \
+                    || (x == "command" && v)) continue
+                break
+            }
+            if (i > NF) exit
+            n = 0; opts = 1; out = ""
+            for (i++; i <= NF; i++) {
+                t = $i
+                if (opts && t == "--") { opts = 0; continue }
+                if (opts && t ~ /^-/) continue
+                if (t ~ /^[0-9]*[<>]/) { if (t ~ /^[0-9]*(>|>>|<|<>|>\|)$/) i++; continue }
+                if (t == "\\" || t == "+") continue
+                n++
+                if (!scratch(t)) out = out (out == "" ? "" : " ") t
+            }
+            printf "rm\t%d\t%s", n, out
+        }')
+        case $rm_out in
+            rm"$tab"0"$tab"*)
+                add_ask "deletes the files it is given"
+                lost_note=1
+                ;;
+            rm"$tab"*)
+                rm_kept=${rm_out#rm"$tab"*"$tab"}
+                if [ -n "$rm_kept" ]; then
+                    add_ask "deletes local files ($rm_kept)"
+                    lost_note=1
+                fi
+                ;;
+        esac
+    fi
+    if tok 'find' && has '[[:space:]](-delete|-(exec|execdir|ok|okdir)[[:space:]]+(\\|[^[:space:]]*/)?rm)[[:space:]]'; then
+        add_ask "deletes the local files find matches"
+        lost_note=1
+    fi
+    if gitcmd 'reset' && tok '--hard'; then
+        add_ask "throws away uncommitted changes (git reset --hard)"
+        lost_note=1
+    fi
+    if gitcmd 'clean' && has '[[:space:]]-[[:alnum:]]*f[[:alnum:]]*[[:space:]]|[[:space:]]--force[[:space:]]' \
+        && ! has '[[:space:]](-[[:alnum:]]*n[[:alnum:]]*|--dry-run)[[:space:]]'; then
+        add_ask "deletes untracked files (git clean)"
+        lost_note=1
+    fi
+    discard=""
+    if gitcmd 'checkout'; then
+        if has '[[:space:]](--|\.|-f|--force)[[:space:]]'; then
+            discard=1
+        elif ! has '[[:space:]](-b|-B|--orphan)[[:space:]]'; then
+            # The names after checkout, after a line with git -C's directory.
+            co=$(printf '%s' "$s" | awk '{
+                for (i = 1; i <= NF && $i != "checkout"; i++) if ($i == "-C") c = $(i + 1)
+                printf "C:%s\n", c
+                for (i++; i <= NF; i++) {
+                    if ($i ~ /^[0-9]*[<>]/) { if ($i ~ /^[0-9]*(>|>>|<|<>|>\|)$/) i++; continue }
+                    if ($i !~ /^-/) print $i
+                }
+            }')
+            base=$here
+            IFS=$nl
+            for f in $co; do
+                case $f in
+                    C:) ;;
+                    C:*) base=$(abs_dir "${f#C:}" "$here") ;;
+                    *'*'* | *'?'* | *'['*) discard=1 ;;
+                    /*) [ -e "$f" ] && discard=1 ;;
+                    *) [ -n "$base" ] && [ -e "$base/$f" ] && discard=1 ;;
+                esac
+            done
+            IFS=$old_ifs
+        fi
+    fi
+    if [ -n "$discard" ] \
+        || { gitcmd 'restore' && { ! tok '--staged|-S' || tok '--worktree|-W'; }; } \
+        || { gitcmd 'switch' && has '[[:space:]](-f|--force|--discard-changes)[[:space:]]'; }; then
+        add_ask "throws away uncommitted changes to files"
+        lost_note=1
+    fi
+    if gitcmd 'worktree' && tok 'remove' && has '[[:space:]](--force|-[[:alnum:]]*f[[:alnum:]]*)[[:space:]]'; then
+        add_ask "deletes a worktree, even with changes that aren't committed"
+        lost_note=1
+    fi
+    if gitcmd 'stash' && tok 'drop|clear'; then
+        add_ask "deletes stashed changes"
+    fi
+    if gitcmd 'branch' && has '[[:space:]](--delete|-[[:alnum:]]*[dD][[:alnum:]]*)[[:space:]]' \
+        && has '[[:space:]](--force|-[[:alnum:]]*[fD][[:alnum:]]*)[[:space:]]'; then
+        add_ask "force-deletes a local branch, even with commits that aren't merged anywhere"
+    fi
+
     # A cd moves where the parts after it run.
     set -- $seg
     case $1 in
@@ -576,6 +733,8 @@ if [ -n "$blocks" ]; then
     exit 2
 fi
 if [ -n "$asks" ]; then
+    [ -n "$lost_note" ] \
+        && asks="$asks; Claude Code's rewind can bring a file back only if Claude edited it with its own tools in this session"
     reason="gnomad-guard: this command $asks."
     if command -v jq >/dev/null 2>&1; then
         jq -cn --arg r "$reason" \
