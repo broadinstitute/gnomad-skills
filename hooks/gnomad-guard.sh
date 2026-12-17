@@ -29,8 +29,12 @@
 # Settings (environment variables):
 #   GNOMAD_SKIP_GUARD=1        turn the hook off.
 #   GNOMAD_GUARD_RP_BUCKETS    more requester-pays buckets, as a regex: a|b.
+#   GNOMAD_GUARD_MAX_WORKERS   cluster size that asks first (default 100).
 
 [ "$GNOMAD_SKIP_GUARD" = 1 ] && exit 0
+# A cluster size that isn't a number falls back to 100.
+max_workers=${GNOMAD_GUARD_MAX_WORKERS:-100}
+case $max_workers in '' | *[!0-9]*) max_workers=100 ;; esac
 
 # ---------------------------------------------------------------------------
 # Read the tool call
@@ -141,6 +145,23 @@ gsutil_billing() {
             if ($i !~ /^-/) exit
         }
     } END { exit !found }'
+}
+
+# The cluster a Dataproc command in $s names: the first word after start,
+# create, modify, update, stop or delete that isn't an option or an option's
+# value (--region us-central1).
+cluster_name() {
+    printf '%s' "$s" | awk '{
+        for (i = 1; i <= NF; i++) if ($i ~ /^(start|create|modify|update|stop|delete)$/) break
+        for (i++; i <= NF; i++) {
+            if ($i ~ /^-/) {
+                if ($i !~ /=/ && $i !~ /^(-q|--quiet|--async|--dry-run|--single-node|--enable-component-gateway|--debug-mode|--requester-pays-allow-all|--big-executors|--update-hail-version|--no-[a-z-]+)$/) i++
+                continue
+            }
+            print $i
+            exit
+        }
+    }'
 }
 
 # The absolute form of directory $1, relative to directory $2. Prints nothing
@@ -894,6 +915,140 @@ for seg in $segs; do
             }
         }')
         [ -n "$other" ] && add_ask "bills a project for buckets gnomad-guard doesn't know are requester-pays ($other); on any other bucket that only costs us"
+    fi
+
+    # -----------------------------------------------------------------------
+    # Dataproc clusters and jobs
+    # -----------------------------------------------------------------------
+    # We share clusters, so stopping or deleting one can kill someone else's
+    # job: hailctl dataproc stop, gcloud dataproc clusters stop or delete,
+    # deployctl dataproc-cluster stop. Cancelling a job, a Dataproc batch or
+    # a Hail Batch asks too. hailctl's --dry-run only prints the gcloud
+    # command, so it passes when the whole command is plain words (letters,
+    # digits and . _ / = : , @ + -, so nothing can run, hide or be commented
+    # out inside it, and the printed command can't be piped to a shell),
+    # hailctl is the part's command, and --dry-run is a word of its own
+    # before any --, not the value of an option before it (--labels
+    # --dry-run).
+    dry=""
+    case $clean in *[!A-Za-z0-9_./=:,@+\ -]*) ;; *)
+        mentions '--dry-run' && printf '%s\n' "$s" | awk '{
+            for (i = 1; i <= NF; i++) {
+                if ($i == "--") exit 1
+                if ($i == "--dry-run") {
+                    p = $(i - 1)
+                    exit (p ~ /^-/ && p !~ /=/ && p !~ /^(-q|--quiet|--async|--single-node|--enable-component-gateway|--debug-mode|--requester-pays-allow-all|--big-executors|--update-hail-version|--no-[a-z-]+)$/)
+                }
+            }
+            exit 1
+        }' && dry=check ;;
+    esac
+    if [ -n "$dry" ]; then
+        dry=""
+        set -- $seg
+        while case $1 in *=*) true ;; *) false ;; esac; do shift; done
+        [ "${1##*/}" = hailctl ] && dry=1
+    fi
+    if mentions 'dataproc' && [ -z "$dry" ]; then
+        if { tok 'gcloud' && tok 'dataproc' && tok 'clusters' && tok 'delete|stop'; } \
+            || { tok 'hailctl' && tok 'dataproc' && tok 'stop'; } \
+            || { tok 'deployctl' && tok 'dataproc-cluster' && tok 'stop'; }; then
+            name=$(cluster_name)
+            add_ask "stops or deletes Dataproc cluster ${name:-?}; someone else's job may be running on it"
+        fi
+        if tok 'gcloud' && tok 'dataproc' && tok 'jobs' && tok 'kill|delete'; then
+            add_ask "cancels a Dataproc job"
+        fi
+        if tok 'gcloud' && tok 'dataproc' && tok 'batches' && tok 'cancel|delete'; then
+            add_ask "cancels or deletes a Dataproc batch"
+        fi
+    fi
+    if tok 'hailctl' && tok 'batch' && tok 'cancel|delete'; then
+        add_ask "cancels a Hail Batch"
+    fi
+
+    # A cluster bills from the moment it starts, so every start asks
+    # (hailctl dataproc start, gcloud dataproc clusters create). The reason
+    # names what makes this one expensive:
+    #   - $max_workers or more workers in all: --num-workers,
+    #     --num-secondary-workers, --num-preemptible-workers, and hailctl's
+    #     --n-workers, --n-pre-workers, -w and -p
+    #   - non-preemptible secondary workers
+    #   - no auto-stop: none of --max-idle, --max-age or --expiration-time,
+    #     with or without gcloud's delete- or stop- in front
+    #   - a --max-idle over a day
+    # A change (hailctl dataproc modify, gcloud dataproc clusters update) asks
+    # only for those, or for removing an auto-stop (--no-max-idle,
+    # --no-max-age). An autoscaling policy's maximum lives in the policy, so
+    # it isn't seen here.
+    starting=""
+    resizing=""
+    if mentions 'dataproc' && [ -z "$dry" ]; then
+        { tok 'hailctl' && tok 'dataproc' && tok 'start'; } \
+            || { tok 'gcloud' && tok 'dataproc' && tok 'clusters' && tok 'create'; } && starting=1
+        { tok 'hailctl' && tok 'dataproc' && tok 'modify'; } \
+            || { tok 'gcloud' && tok 'dataproc' && tok 'clusters' && tok 'update'; } && resizing=1
+    fi
+    if [ -n "$starting$resizing" ]; then
+        name=$(cluster_name)
+        hc=""
+        tok 'hailctl' && hc=1
+        # The total workers, a tab, a --max-idle over a day, if any, a tab,
+        # and the values it can't read: a worker count that isn't a number
+        # ($N, or 4'00', split in two), or a --max-idle that isn't a run of
+        # numbers and units (2d1h). hailctl's -w and -p can have the value
+        # attached (-w400).
+        sizes=$(printf '%s' "$s" | awk -v hc="$hc" '{
+            for (i = 1; i <= NF; i++) {
+                n = split($i, kv, "=")
+                key = kv[1]
+                v = (n > 1 ? kv[2] : $(i + 1))
+                after = (n > 1 ? $(i + 1) : $(i + 2))
+                if (hc && $i ~ /^-[wp]./) { key = substr($i, 1, 2); v = substr($i, 3); after = $(i + 1) }
+                split_v = (after ~ /^[0-9]+[smhdSMHD]?$/)
+                if (key ~ /^--(num-(secondary-|preemptible-)?workers|n-workers|n-pre-workers)$/ \
+                    || (hc && key ~ /^-[wp]$/)) {
+                    if (v ~ /^[0-9]+$/ && !split_v) t += v
+                    else bad = bad (bad == "" ? "" : "; ") "a worker count gnomad-guard cannot read (" v ")"
+                }
+                if (key ~ /^--((delete|stop)-)?max-idle$/) {
+                    if (v !~ /^([0-9]+[smhdSMHD])+$/ || split_v) {
+                        bad = bad (bad == "" ? "" : "; ") "a --max-idle gnomad-guard cannot read (" v ")"
+                        continue
+                    }
+                    x = 0; w = tolower(v)
+                    while (match(w, /^[0-9]+[smhd]/)) {
+                        u = substr(w, RLENGTH, 1)
+                        x += substr(w, 1, RLENGTH - 1) * (u == "d" ? 86400 : u == "h" ? 3600 : u == "m" ? 60 : 1)
+                        w = substr(w, RLENGTH + 1)
+                    }
+                    if (x > 86400) idle = v
+                }
+            }
+            printf "%d\t%s\t%s", t, idle, bad
+        }')
+        workers=${sizes%%"$tab"*}
+        idle=${sizes#*"$tab"}
+        bad=${idle#*"$tab"}
+        idle=${idle%%"$tab"*}
+        cost=""
+        [ "$workers" -ge "$max_workers" ] && cost="$workers workers"
+        [ -n "$bad" ] && cost="${cost:+$cost; }$bad"
+        has 'non-preemptible' && cost="${cost:+$cost; }non-preemptible secondary workers"
+        [ -n "$idle" ] && cost="${cost:+$cost; }--max-idle $idle, more than a day"
+        if [ -n "$starting" ]; then
+            has '[[:space:]]--((delete|stop)-)?(max-idle|max-age|expiration-time)([[:space:]=])' \
+                || cost="${cost:+$cost; }no --max-idle or --max-age, so it bills until someone stops it"
+            if [ -n "$cost" ]; then
+                add_ask "starts Dataproc cluster ${name:-?}: $cost"
+            else
+                add_ask "starts Dataproc cluster ${name:-?}, which bills while it runs"
+            fi
+        else
+            has '[[:space:]]--no-((delete|stop)-)?(max-idle|max-age|expiration-time)[[:space:]]' \
+                && cost="${cost:+$cost; }removes its auto-stop, so it bills until someone stops it"
+            [ -n "$cost" ] && add_ask "modifies Dataproc cluster ${name:-?}: $cost"
+        fi
     fi
 
     # A cd moves where the parts after it run.

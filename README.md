@@ -75,6 +75,12 @@ script.
   `hailctl config set gcs_requester_pays/project`. Blocks a billing project
   on a bucket it doesn't know is requester-pays, and settings that bill
   every bucket.
+- **Dataproc:** asks before every cluster start, saying when it has 100+
+  workers, no `--max-idle`, `--max-age` or `--expiration-time`, or a
+  `--max-idle` over a day; before a change to 100+ workers, a long
+  `--max-idle` or no auto-stop (`--no-max-idle`); and before stopping or
+  deleting a cluster or cancelling a job or batch. A plain
+  `hailctl dataproc ... --dry-run`, with no pipe, redirect or quoting, passes.
 
 It matches the command text, so it also catches spellings that permission
 rules miss, such as `git push origin main --force` or
@@ -88,6 +94,7 @@ Settings, as environment variables:
 
 - `GNOMAD_SKIP_GUARD=1` turns it off.
 - `GNOMAD_GUARD_RP_BUCKETS` names more requester-pays buckets, as `a|b`.
+- `GNOMAD_GUARD_MAX_WORKERS` is the cluster size that asks first (default 100).
 
 Try it, and run its test cases:
 
