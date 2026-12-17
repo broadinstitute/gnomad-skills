@@ -70,9 +70,10 @@ user to confirm it:
    content rather than commit dates: a rebase or `/gnomad-clean-git-history` gives
    every commit a new date even when the content is unchanged. If the branch
    was rebased onto a newer base since, limit the diff to this branch's files
-   (`git diff -z --name-only '<base>...HEAD' | xargs -0 git diff --stat <that commit> HEAD --`;
+   (`git diff -z --name-only '<base>...HEAD' | xargs -0 git --literal-pathspecs diff --stat <that commit> HEAD --`;
    the `-z` and `-0` pass each file name whole, whatever characters it
-   holds). If git warns that the log
+   holds, and `--literal-pathspecs` has git read each as a name, not as a
+   pattern). If git warns that the log
    only goes back to a later date, the reflog can't tell you (the branch is
    newer than the run, or this is a different clone); list the commits dated
    after the run instead
