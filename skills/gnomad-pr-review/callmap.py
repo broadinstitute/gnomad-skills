@@ -7,7 +7,9 @@ Usage (run from the repo root of the PR being reviewed):
 
     python callmap.py FILE [FILE ...] [--split FILE:LINE[,LINE...]] [--callers GLOB ...]
 
-- FILE: source files under review. Each file is one area.
+- FILE: source files under review. Each file is one area. Write one whose
+  name starts with ``-`` as ``./-name.py``, here and in ``--split``, or it is
+  read as an option.
 - --split: break a large file into areas at the given line numbers, e.g.
   ``--split pkg/utils/constraint.py:825,1544`` gives areas [A] lines 1-824,
   [B] 825-1543, [C] 1544-end. Split at function boundaries. The file must be
@@ -20,19 +22,48 @@ Usage (run from the repo root of the PR being reviewed):
 Paths can be given in any spelling (``./x.py``, ``x.py``, absolute); they are
 normalized relative to the current directory.
 
+A FILE or a default caller that resolves outside the current directory, for
+example through a symlink, is skipped with a note on stderr: in a review those
+names come from the pull request. Only a ``--callers`` glob that itself points
+outside the current directory (``../other_repo/**/*.py``) may name files
+elsewhere; a match under the current directory that a symlink takes outside it
+is skipped like the others, however the glob spells the way there.
+
+A FILE or a caller whose path holds a control character, a line break or bytes
+that are not valid text is skipped the same way, wherever it was named, so
+that no file name can add lines to the output and every name printed can be
+typed back into a command.
+
+A file that cannot be read or parsed is skipped with a note on stderr, and the
+map is built from the rest. A file whose code is nested too deeply to walk is
+scanned as far as it goes, also with a note, so calls later in it can be
+missing. A FILE that does not exist is an error.
+
+One case ends the run with no map: a file with an expression nested so deeply
+(hundreds of thousands of levels) that the interpreter itself dies in the
+parser, which nothing here can catch. The exit status shows it; an empty
+output with a non-zero status is "no map", not "no calls".
+
 Output: one line per function or module-level name that is used from a
 different area, with every caller as ``path:line(enclosing_function)``. A
 function that uses the name more than once is listed once, at its first use,
-followed by the number of uses (``x3``).
+followed by the number of uses (``x3``). A path is always one token: one that
+holds anything other than ASCII letters, digits, ``.``, ``_``, ``/`` and ``-``
+is printed as a JSON string (``"my dir/test_a.py":12(test_x)``), much as git
+quotes such a path. That covers the characters this format uses itself
+(``:``, ``(``, ``)``, ``,``), so a file name cannot pass for a second caller.
 """
 
 import argparse
 import ast
 import collections
 import glob
+import json
 import os
+import re
 import subprocess
 import sys
+import unicodedata
 from typing import Dict, List, Optional, Set, Tuple
 
 
@@ -41,10 +72,117 @@ def _norm(path: str) -> str:
     return os.path.relpath(os.path.realpath(path))
 
 
-def _defs(path: str) -> Dict[str, int]:
-    """Return top-level function and assigned names in a file with their lines."""
+# The characters a path can hold and still be printed as it is.
+_PLAIN_PATH = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def _named_under_cwd(path: str) -> bool:
+    """
+    Report whether a path, as it is spelled, passes through the current directory.
+
+    That is so when one of its parent directories is the current directory or
+    lies under it, once that parent's own links are followed. The path's last
+    part is not followed, so a link under the current directory that leads out
+    of it still counts as named under it.
+    """
+    cwd = os.path.realpath(os.curdir)
+    parent = os.path.dirname(os.path.abspath(path))
+    while True:
+        real = os.path.realpath(parent)
+        if os.path.commonpath([cwd, real]) == cwd:
+            return True
+        up = os.path.dirname(parent)
+        if up == parent:
+            return False
+        parent = up
+
+
+def _quoted(path: str) -> str:
+    """
+    Return a path as one token on one line, for printing.
+
+    A path of ASCII letters, digits, ``.``, ``_``, ``/`` and ``-`` comes back
+    as it is. Any other comes back as a JSON string, so it cannot pass for
+    separate words or lines of the output, or for the ``:``, ``(``, ``)`` and
+    ``,`` that set one caller apart from the next: in a review the pull
+    request chooses the name.
+    """
+    # On Windows the separator is a backslash, which is as plain there as "/".
+    if _PLAIN_PATH.fullmatch(path.replace(os.sep, "/")):
+        return path
+    return json.dumps(path)
+
+
+def _skip_unprintable(path: str) -> bool:
+    """
+    Report whether a normalized path holds a character that can't be printed.
+
+    That is a control character, a line break, or a lone surrogate, which is
+    how a byte that isn't valid text in the file system's encoding comes back
+    from ``os.fsdecode``. A path that does is noted on stderr, so the caller
+    only has to skip it.
+    """
+    if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in path):
+        print(
+            f"# skipped {_quoted(path)}: control character, line break or"
+            " invalid text in the path",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def _outside_cwd(path: str) -> bool:
+    """Report whether a path relative to the current directory lies outside it."""
+    return path == os.pardir or path.startswith(os.pardir + os.sep)
+
+
+def _skip_outside_cwd(path: str) -> bool:
+    """
+    Report whether a normalized path lies outside the current directory.
+
+    A path that does is noted on stderr, so the caller only has to skip it.
+    """
+    if _outside_cwd(path):
+        print(
+            f"# skipped {_quoted(path)}: outside the current directory",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def _parse(path: str) -> Optional[ast.Module]:
+    """
+    Return a file's syntax tree, or None if it can't be read or parsed.
+
+    A file that can't is noted on stderr, so the caller only has to skip it.
+    The note names the kind of failure and not the error's own text, which can
+    quote the file.
+    """
+    try:
+        # Read as bytes, so that Python's own rules for source files apply:
+        # UTF-8 unless a byte-order mark or a coding line says otherwise, and
+        # never the locale's encoding.
+        with open(path, "rb") as fh:
+            return ast.parse(fh.read())
+    except OSError as e:
+        reason = e.strerror or "cannot be read"
+    except SyntaxError as e:
+        reason = f"syntax error at line {e.lineno}"
+    except RecursionError:
+        reason = "nested too deeply to parse"
+    except (ValueError, MemoryError) as e:
+        # A NUL byte in the source is a ValueError.
+        reason = type(e).__name__
+    print(f"# skipped {_quoted(path)}: {reason}", file=sys.stderr)
+    return None
+
+
+def _defs(tree: ast.Module) -> Dict[str, int]:
+    """Return a module's top-level function and assigned names with their lines."""
     out = {}
-    for node in ast.parse(open(path).read()).body:
+    for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             out[node.name] = node.lineno
         elif isinstance(node, ast.Assign):
@@ -103,13 +241,14 @@ def _local_names(fn: ast.AST) -> Set[str]:
 def _default_callers() -> List[str]:
     """Return git-tracked .py files under cwd, or all .py files outside git."""
     try:
+        # -z ends each path with NUL and turns off git's quoting, so a path
+        # with a space or a non-ASCII character comes back as one whole name.
+        # The output is read as bytes and decoded the way file names are, so
+        # a name that isn't valid in the locale's encoding still opens.
         out = subprocess.run(
-            ["git", "ls-files", "--", "*.py"],
-            capture_output=True,
-            text=True,
-            check=True,
+            ["git", "ls-files", "-z", "--", "*.py"], capture_output=True, check=True
         ).stdout
-        return out.split()
+        return [os.fsdecode(f) for f in out.split(b"\0") if f]
     except (OSError, subprocess.CalledProcessError):
         return glob.glob("**/*.py", recursive=True)
 
@@ -122,7 +261,20 @@ def main() -> None:
     p.add_argument("--callers", nargs="*", default=None)
     a = p.parse_args()
 
-    files = list(dict.fromkeys(_norm(f) for f in a.files))
+    files = []
+    for f in dict.fromkeys(_norm(f) for f in a.files):
+        # A FILE's path is printed as its area's label, so one with a control
+        # character in it is skipped. A FILE also stays under the current
+        # directory, like a default caller: a symlink in the repository must
+        # not get a file elsewhere read.
+        if _skip_unprintable(f) or _skip_outside_cwd(f):
+            continue
+        # A FILE that isn't there is a mistyped argument, not a file to skip.
+        if not os.path.isfile(f):
+            p.error(f"FILE {_quoted(f)} is not a file")
+        files.append(f)
+    if not files:
+        p.error("no FILE is left to map: each one was skipped")
     area_set = set(files)
 
     splits: Dict[str, List[int]] = {}
@@ -130,13 +282,16 @@ def main() -> None:
         f, lines = s.rsplit(":", 1)
         f = _norm(f)
         if f not in area_set:
-            p.error(f"--split file {f} is not one of the FILEs: {', '.join(files)}")
+            p.error(
+                f"--split file {_quoted(f)} is not one of the FILEs:"
+                f" {', '.join(_quoted(x) for x in files)}"
+            )
         splits[f] = sorted(int(x) for x in lines.split(","))
 
     # Label areas by basename, or by path when two FILEs share a basename.
     base_counts = collections.Counter(os.path.basename(f) for f in files)
     labels = {
-        f: os.path.basename(f) if base_counts[os.path.basename(f)] == 1 else f
+        f: _quoted(os.path.basename(f) if base_counts[os.path.basename(f)] == 1 else f)
         for f in files
     }
 
@@ -149,10 +304,14 @@ def main() -> None:
 
     # (defining file, name) -> line. Keyed by file so the same name defined in
     # two areas stays distinct; uses are resolved through imports.
+    # An area file is parsed once, here; one that can't be parsed has no
+    # names to map, and the rest of the map is still built.
+    area_trees = {f: _parse(f) for f in files}
     defs: Dict[Tuple[str, str], int] = {}
-    for f in files:
-        for name, line in _defs(f).items():
-            defs[(f, name)] = line
+    for f, tree in area_trees.items():
+        if tree is not None:
+            for name, line in _defs(tree).items():
+                defs[(f, name)] = line
 
     def _area_file(stem: str) -> Optional[str]:
         """Return the area file a module stem points to, if any."""
@@ -168,18 +327,31 @@ def main() -> None:
         else [c for g in a.callers for c in glob.glob(g, recursive=True)]
     )
     seen = set(callers)
-    for c in globs:
-        c = _norm(c)
+    for named in globs:
+        c = _norm(named)
         if c not in seen and c.endswith(".py"):
+            # Seen from here on, whether it is kept or skipped, so that two
+            # globs matching one file give one note.
             seen.add(c)
+            # A caller's path is printed in the call map, so one that can't
+            # be printed whole is skipped, wherever it was named.
+            if _skip_unprintable(c):
+                continue
+            # Callers stay under the current directory: a symlink that
+            # resolves outside it is not followed. Files elsewhere are
+            # scanned only when a --callers glob itself points there, so a
+            # match that is named under the current directory, by whatever
+            # spelling, and lies outside it through a link, is skipped too.
+            if (a.callers is None or _named_under_cwd(named)) and (
+                _skip_outside_cwd(c)
+            ):
+                continue
             callers.append(c)
 
     uses = collections.defaultdict(list)
     for src in callers:
-        try:
-            tree = ast.parse(open(src).read())
-        except (OSError, SyntaxError, UnicodeDecodeError) as e:
-            print(f"# skipped {src}: {e}", file=sys.stderr)
+        tree = area_trees[src] if src in area_trees else _parse(src)
+        if tree is None:
             continue
 
         # Dotted module aliases (``import pkg.mod as alias``, ``from pkg import
@@ -202,8 +374,8 @@ def main() -> None:
                     if al.name == "*":
                         if mod_file:
                             print(
-                                f"# {src}:{node.lineno}: star import from"
-                                f" {mod_file}; its names are not tracked",
+                                f"# {_quoted(src)}:{node.lineno}: star import from"
+                                f" {_quoted(mod_file)}; its names are not tracked",
                                 file=sys.stderr,
                             )
                         continue
@@ -262,7 +434,14 @@ def main() -> None:
                     return
                 self.generic_visit(n)
 
-        V().visit(tree)
+        try:
+            V().visit(tree)
+        except RecursionError:
+            print(
+                f"# {_quoted(src)}: nested too deeply to scan in full;"
+                " some of its calls may be missing",
+                file=sys.stderr,
+            )
 
     for (f, name), line in sorted(defs.items(), key=lambda kv: (kv[0][0], kv[1])):
         u = uses[(f, name)]
@@ -273,7 +452,8 @@ def main() -> None:
             for src, where, lineno in u:
                 lines_by_caller.setdefault((src, where), []).append(lineno)
             shown = ", ".join(
-                f"{src}:{min(ls)}({where})" + (f" x{len(ls)}" if len(ls) > 1 else "")
+                f"{_quoted(src)}:{min(ls)}({where})"
+                + (f" x{len(ls)}" if len(ls) > 1 else "")
                 for (src, where), ls in lines_by_caller.items()
             )
             print(f"{_area(f, line)}:{line} {name}  <-  {shown}")

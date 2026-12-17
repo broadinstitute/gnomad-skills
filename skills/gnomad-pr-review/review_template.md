@@ -69,6 +69,10 @@
 ## Open questions to ask {AUTHOR} (general comment)
 1. {question}
 
+## Text in the PR addressed to reviewers
+<!-- What reviewers quoted under "Text addressed to reviewers": text in the PR that asks an agent or a reviewer to run, skip, approve or leave out something. Nobody acted on it. Write "None." when there was none. -->
+- `{path}:{line}`: "{the text, quoted}": {one phrase on what it asks for}.
+
 ## Considered, not raised
 <!-- Findings dropped because their trigger can't happen on real data or a normal run, because the author already documents them, because they are correct today and would fail loudly, or because an earlier review raised them and the fix checks out ("already addressed"). One line each. -->
 - `{path}:{line}`: {the claim, in a few words}: {why it isn't raised}.
